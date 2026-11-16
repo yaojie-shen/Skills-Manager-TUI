@@ -351,10 +351,128 @@ fn tag_and_preset_projection_duplicates_rows_but_keeps_unique_hit_counts() {
             .collect::<Vec<_>>(),
         [
             ("Daily", 1, 2),
-            ("No preset (unassigned)", 1, 1),
-            ("Team", 2, 2)
+            ("Team", 2, 2),
+            ("No preset (unassigned)", 1, 1)
         ]
     );
+}
+
+fn assert_membership_bucket_order(grouping: GroupMode, order: GroupOrder, agent_owned: bool) {
+    use super::organization::Item;
+
+    let (last_name, bucket_title, bucket_id, named_id, suffix): (
+        _,
+        _,
+        _,
+        fn(String) -> GroupId,
+        _,
+    ) = match grouping {
+        GroupMode::Preset => (
+            "Zeta",
+            "No preset (unassigned)",
+            GroupId::NoPreset,
+            GroupId::Preset,
+            "preset",
+        ),
+        GroupMode::Tag => (
+            "zulu",
+            "Untagged (no tags)",
+            GroupId::Untagged,
+            GroupId::Tag,
+            "tag",
+        ),
+        _ => unreachable!(),
+    };
+    let records = vec![
+        record("alpha", "Alpha", &["Alpha"], &["Alpha"]),
+        record("last-one", "Last one", &[last_name], &[last_name]),
+        record("last-two", "Last two", &[last_name], &[last_name]),
+        record("same-title", "Same title", &[bucket_title], &[bucket_title]),
+        record("unassigned-one", "Unassigned one", &[], &[]),
+        record("unassigned-two", "Unassigned two", &[], &[]),
+        record("unassigned-three", "Unassigned three", &[], &[]),
+    ];
+    let hits: Vec<_> = records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| hit(index, &record.key, 1.0))
+        .collect();
+    let mut items = items(&hits, &records);
+    if agent_owned {
+        for key in ["owned-one", "owned-two", "owned-three", "owned-four"] {
+            items.push(Item {
+                record: None,
+                score: 1.0,
+                name: key,
+                key,
+            });
+        }
+    }
+    let organized = Organized::build(
+        &items,
+        items.iter().map(|item| item.record),
+        &BTreeMap::new(),
+        grouping,
+        SortMode::NameDesc,
+        order,
+        false,
+        true,
+    );
+    let alpha = (named_id("Alpha".into()), 1);
+    let last = (named_id(last_name.into()), 2);
+    let same_title = (named_id(bucket_title.into()), 1);
+    let mut expected = match order {
+        GroupOrder::Name => vec![alpha, same_title, last],
+        GroupOrder::Count => vec![last, alpha, same_title],
+    };
+    expected.push((bucket_id, 3));
+    if agent_owned {
+        expected.push((GroupId::AgentOwned, 4));
+    }
+    assert_eq!(
+        organized
+            .groups
+            .iter()
+            .map(|group| (group.id.clone(), group.hits.len()))
+            .collect::<Vec<_>>(),
+        expected,
+        "{grouping:?}, {order:?}, agent_owned={agent_owned}"
+    );
+    let named = organized
+        .groups
+        .iter()
+        .find(|group| group.id == named_id(bucket_title.into()))
+        .unwrap();
+    assert_eq!(named.title, format!("{bucket_title} ({suffix})"));
+}
+
+#[test]
+fn preset_name_order_keeps_unassigned_after_named_groups() {
+    assert_membership_bucket_order(GroupMode::Preset, GroupOrder::Name, false);
+}
+
+#[test]
+fn preset_count_order_keeps_largest_unassigned_bucket_after_named_groups() {
+    assert_membership_bucket_order(GroupMode::Preset, GroupOrder::Count, false);
+}
+
+#[test]
+fn tag_name_order_keeps_untagged_after_named_groups() {
+    assert_membership_bucket_order(GroupMode::Tag, GroupOrder::Name, false);
+}
+
+#[test]
+fn tag_count_order_keeps_largest_untagged_bucket_after_named_groups() {
+    assert_membership_bucket_order(GroupMode::Tag, GroupOrder::Count, false);
+}
+
+#[test]
+fn agent_owned_stays_after_membership_buckets_in_both_group_orders() {
+    for grouping in [GroupMode::Preset, GroupMode::Tag] {
+        for order in [GroupOrder::Name, GroupOrder::Count] {
+            assert_membership_bucket_order(grouping, order, true);
+        }
+    }
 }
 
 #[test]

@@ -6,6 +6,8 @@
 //! Serializable preferences retain requested modes; effective fallbacks never
 //! overwrite them. GroupId encodes membership identity, not labels or indices,
 //! so collapsed preferences can outlive temporarily absent result groups.
+//! Both group orders put named groups first, then no-membership buckets, then
+//! agent-owned items.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,7 +128,7 @@ pub(crate) enum GroupId {
 }
 
 /// Caller-provided sort keys and optional Library membership source.
-/// Items without a record belong to the pinned-last agent-owned group.
+/// Items without a record belong to the agent-owned group.
 pub(crate) struct Item<'a> {
     pub record: Option<&'a SkillRecord>,
     pub score: f32,
@@ -219,24 +221,28 @@ impl Organized {
                 };
             }
         }
-        groups.sort_by(|a, b| match (&a.id, &b.id) {
-            (GroupId::AgentOwned, GroupId::AgentOwned) => Ordering::Equal,
-            (GroupId::AgentOwned, _) => Ordering::Greater,
-            (_, GroupId::AgentOwned) => Ordering::Less,
-            _ => match group_order {
-                GroupOrder::Name => match (&a.id, &b.id) {
-                    (GroupId::Local, GroupId::Local) => Ordering::Equal,
-                    (GroupId::Local, _) => Ordering::Less,
-                    (_, GroupId::Local) => Ordering::Greater,
-                    _ => natural_cmp(&a.title, &b.title).then_with(|| a.id.cmp(&b.id)),
-                },
-                GroupOrder::Count => b
-                    .hits
-                    .len()
-                    .cmp(&a.hits.len())
-                    .then_with(|| natural_cmp(&a.title, &b.title))
-                    .then_with(|| a.id.cmp(&b.id)),
-            },
+        let rank = |id: &GroupId| match id {
+            GroupId::Untagged | GroupId::NoPreset => 1,
+            GroupId::AgentOwned => 2,
+            _ => 0,
+        };
+        groups.sort_by(|a, b| {
+            rank(&a.id)
+                .cmp(&rank(&b.id))
+                .then_with(|| match group_order {
+                    GroupOrder::Name => match (&a.id, &b.id) {
+                        (GroupId::Local, GroupId::Local) => Ordering::Equal,
+                        (GroupId::Local, _) => Ordering::Less,
+                        (_, GroupId::Local) => Ordering::Greater,
+                        _ => natural_cmp(&a.title, &b.title).then_with(|| a.id.cmp(&b.id)),
+                    },
+                    GroupOrder::Count => b
+                        .hits
+                        .len()
+                        .cmp(&a.hits.len())
+                        .then_with(|| natural_cmp(&a.title, &b.title))
+                        .then_with(|| a.id.cmp(&b.id)),
+                })
         });
         Self {
             flat: Vec::new(),
