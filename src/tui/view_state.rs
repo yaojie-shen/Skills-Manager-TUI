@@ -1,8 +1,10 @@
-//! Disposable, local main-Library view preferences; never Library metadata.
+//! Disposable, local Library and Agents-panel view preferences; never Library metadata.
 //!
 //! Only explicit preferences are stored, keyed by losslessly encoded canonical
-//! roots. Missing, corrupt or incompatible data loads defaults and is recreated
-//! on the next preference save, without migration. Actual I/O errors abort saves.
+//! roots, with independent Library and Agents entries. Missing Agents entries
+//! default to preset grouping. Missing, corrupt or incompatible data loads defaults
+//! and is recreated on the next preference save, without migration. Actual I/O
+//! errors abort saves.
 //! Under a nonblocking sibling lock, saves reread current-format data, preserve
 //! other Libraries and atomically replace the file. Same-Library saves are
 //! last-successful-save-wins; no shared-host/NFS guarantees or unlocked fallback.
@@ -40,6 +42,8 @@ impl Default for Preferences {
 struct Document {
     schema: u32,
     libraries: BTreeMap<String, Preferences>,
+    #[serde(default)]
+    agents: BTreeMap<String, Preferences>,
 }
 
 impl Default for Document {
@@ -47,6 +51,7 @@ impl Default for Document {
         Self {
             schema: 1,
             libraries: BTreeMap::new(),
+            agents: BTreeMap::new(),
         }
     }
 }
@@ -106,15 +111,21 @@ impl Store {
             .unwrap_or_default())
     }
 
-    pub(crate) fn load(&self) -> Result<Preferences> {
-        Ok(self
-            .read()?
-            .libraries
-            .remove(&self.library)
-            .unwrap_or_default())
+    pub(crate) fn load(&self) -> Result<(Preferences, Preferences)> {
+        let mut document = self.read()?;
+        Ok((
+            document.libraries.remove(&self.library).unwrap_or_default(),
+            document
+                .agents
+                .remove(&self.library)
+                .unwrap_or_else(|| Preferences {
+                    grouping: GroupMode::Preset,
+                    ..Preferences::default()
+                }),
+        ))
     }
 
-    pub(crate) fn save(&self, preferences: &Preferences) -> Result<()> {
+    pub(crate) fn save(&self, library: &Preferences, agents: &Preferences) -> Result<()> {
         let parent = self
             .path
             .parent()
@@ -133,7 +144,8 @@ impl Store {
         let mut document = self.read()?;
         document
             .libraries
-            .insert(self.library.clone(), preferences.clone());
+            .insert(self.library.clone(), library.clone());
+        document.agents.insert(self.library.clone(), agents.clone());
         skills::util::write_atomic(&self.path, toml::to_string(&document)?.as_bytes())
     }
 }
@@ -168,15 +180,97 @@ mod tests {
         }
     }
 
+    fn agents_preferences() -> Preferences {
+        Preferences {
+            grouping: GroupMode::Preset,
+            ..Preferences::default()
+        }
+    }
+
+    #[test]
+    fn both_pages_round_trip_with_independent_values_and_agent_owned_identity() {
+        let (_dir, store) = fixture();
+        assert_eq!(
+            store.load().unwrap(),
+            (Preferences::default(), agents_preferences())
+        );
+        let agents = Preferences {
+            layout: Some(UiLayout::List),
+            sorting: SortMode::NameDesc,
+            collapsed: [GroupId::AgentOwned, GroupId::Preset("absent".into())].into(),
+            ..agents_preferences()
+        };
+        store.save(&preferences(), &agents).unwrap();
+        assert_eq!(store.load().unwrap(), (preferences(), agents));
+    }
+
+    #[test]
+    fn old_documents_keep_library_preferences_and_new_documents_are_backward_readable() {
+        #[derive(Serialize, Deserialize)]
+        struct OldDocument {
+            schema: u32,
+            libraries: BTreeMap<String, Preferences>,
+        }
+        let (_dir, store) = fixture();
+        let old = OldDocument {
+            schema: 1,
+            libraries: [(store.library.clone(), preferences())].into(),
+        };
+        std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
+        let original = toml::to_string(&old).unwrap();
+        std::fs::write(&store.path, &original).unwrap();
+        assert_eq!(store.load().unwrap(), (preferences(), agents_preferences()));
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), original);
+        let agents = Preferences {
+            collapsed: [GroupId::AgentOwned].into(),
+            ..agents_preferences()
+        };
+        store.save(&preferences(), &agents).unwrap();
+        let text = std::fs::read_to_string(&store.path).unwrap();
+        let backward: OldDocument = toml::from_str(&text).unwrap();
+        assert_eq!(backward.schema, old.schema);
+        assert_eq!(backward.libraries, old.libraries);
+    }
+
+    #[test]
+    fn agents_save_preserves_library_tables_byte_for_byte_and_other_agents() {
+        let (dir, first) = fixture();
+        let other_root = dir.path().join("other");
+        std::fs::create_dir(&other_root).unwrap();
+        let other = Store::new(first.path.clone(), &other_root).unwrap();
+        first.save(&preferences(), &agents_preferences()).unwrap();
+        other.save(&Preferences::default(), &preferences()).unwrap();
+        let before = std::fs::read_to_string(&first.path).unwrap();
+        let agents = Preferences {
+            layout: Some(UiLayout::List),
+            collapsed: [GroupId::AgentOwned].into(),
+            ..agents_preferences()
+        };
+        first.save(&first.load().unwrap().0, &agents).unwrap();
+        let after = std::fs::read_to_string(&first.path).unwrap();
+        // The serializer writes the unchanged libraries map before agents.
+        assert_eq!(
+            before.split("[agents.").next(),
+            after.split("[agents.").next()
+        );
+        assert_eq!(first.load().unwrap(), (preferences(), agents));
+        assert_eq!(
+            other.load().unwrap(),
+            (Preferences::default(), preferences())
+        );
+    }
+
     #[test]
     fn round_trip_preserves_all_preferences_and_distinct_group_identities() {
         let (_dir, store) = fixture();
-        assert_eq!(store.load().unwrap(), Preferences::default());
+        assert_eq!(store.load().unwrap().0, Preferences::default());
         assert!(!store.path.exists(), "loading must not save");
-        store.save(&preferences()).unwrap();
-        assert_eq!(store.load().unwrap(), preferences());
-        store.save(&Preferences::default()).unwrap();
-        assert_eq!(store.load().unwrap().layout, None);
+        store.save(&preferences(), &agents_preferences()).unwrap();
+        assert_eq!(store.load().unwrap().0, preferences());
+        store
+            .save(&Preferences::default(), &agents_preferences())
+            .unwrap();
+        assert_eq!(store.load().unwrap().0.layout, None);
     }
 
     #[test]
@@ -185,12 +279,14 @@ mod tests {
         let second_root = dir.path().join("second");
         std::fs::create_dir(&second_root).unwrap();
         let second = Store::new(first.path.clone(), &second_root).unwrap();
-        first.save(&preferences()).unwrap();
-        assert_eq!(second.load().unwrap(), Preferences::default());
-        second.save(&Preferences::default()).unwrap();
-        first.save(&preferences()).unwrap();
-        assert_eq!(second.load().unwrap(), Preferences::default());
-        assert_eq!(first.load().unwrap(), preferences());
+        first.save(&preferences(), &agents_preferences()).unwrap();
+        assert_eq!(second.load().unwrap().0, Preferences::default());
+        second
+            .save(&Preferences::default(), &agents_preferences())
+            .unwrap();
+        first.save(&preferences(), &agents_preferences()).unwrap();
+        assert_eq!(second.load().unwrap().0, Preferences::default());
+        assert_eq!(first.load().unwrap().0, preferences());
     }
 
     #[test]
@@ -204,17 +300,20 @@ mod tests {
             "\u{fffd}",
         ] {
             std::fs::write(&store.path, text).unwrap();
-            assert_eq!(store.load().unwrap(), Preferences::default());
+            assert_eq!(
+                store.load().unwrap(),
+                (Preferences::default(), agents_preferences())
+            );
             assert_eq!(std::fs::read_to_string(&store.path).unwrap(), text);
-            store.save(&preferences()).unwrap();
-            assert_eq!(store.load().unwrap(), preferences());
+            store.save(&preferences(), &agents_preferences()).unwrap();
+            assert_eq!(store.load().unwrap().0, preferences());
         }
     }
 
     #[test]
     fn contention_and_io_errors_do_not_replace_state() {
         let (_dir, store) = fixture();
-        store.save(&preferences()).unwrap();
+        store.save(&preferences(), &agents_preferences()).unwrap();
         let before = std::fs::read(&store.path).unwrap();
         let lock = std::fs::OpenOptions::new()
             .read(true)
@@ -222,15 +321,21 @@ mod tests {
             .open(store.path.with_file_name("view-state.lock"))
             .unwrap();
         lock.try_lock().unwrap();
-        assert!(store.save(&Preferences::default()).is_err());
+        assert!(
+            store
+                .save(&Preferences::default(), &agents_preferences())
+                .is_err()
+        );
         assert_eq!(std::fs::read(&store.path).unwrap(), before);
         lock.unlock().unwrap();
         drop(lock);
-        store.save(&Preferences::default()).unwrap();
+        store
+            .save(&Preferences::default(), &agents_preferences())
+            .unwrap();
         std::fs::remove_file(&store.path).unwrap();
         std::fs::create_dir(&store.path).unwrap();
         assert!(store.load().is_err());
-        assert!(store.save(&preferences()).is_err());
+        assert!(store.save(&preferences(), &agents_preferences()).is_err());
         assert!(store.path.is_dir());
     }
 
@@ -244,10 +349,13 @@ mod tests {
         );
         for bytes in [vec![0xff, 0xfe], own.into_bytes()] {
             std::fs::write(&store.path, &bytes).unwrap();
-            assert_eq!(store.load().unwrap(), Preferences::default());
+            assert_eq!(
+                store.load().unwrap(),
+                (Preferences::default(), agents_preferences())
+            );
             assert_eq!(std::fs::read(&store.path).unwrap(), bytes);
-            store.save(&preferences()).unwrap();
-            assert_eq!(store.load().unwrap(), preferences());
+            store.save(&preferences(), &agents_preferences()).unwrap();
+            assert_eq!(store.load().unwrap().0, preferences());
         }
     }
 
@@ -256,14 +364,18 @@ mod tests {
     fn permission_denied_state_and_unwritable_parent_are_non_destructive() {
         use std::os::unix::fs::PermissionsExt;
         let (dir, store) = fixture();
-        store.save(&preferences()).unwrap();
+        store.save(&preferences(), &agents_preferences()).unwrap();
         let before = std::fs::read(&store.path).unwrap();
         std::fs::set_permissions(&store.path, std::fs::Permissions::from_mode(0o000)).unwrap();
         // A root-runner can bypass Unix permissions; the directory-path test
         // still covers I/O failures on those runners.
         if unsafe { libc::geteuid() } != 0 {
             assert!(store.load().is_err());
-            assert!(store.save(&Preferences::default()).is_err());
+            assert!(
+                store
+                    .save(&Preferences::default(), &agents_preferences())
+                    .is_err()
+            );
         }
         std::fs::set_permissions(&store.path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(std::fs::read(&store.path).unwrap(), before);
@@ -272,7 +384,11 @@ mod tests {
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o500)).unwrap();
         let unwritable = Store::new(blocked.join("view-state.toml"), dir.path()).unwrap();
         if unsafe { libc::geteuid() } != 0 {
-            assert!(unwritable.save(&preferences()).is_err());
+            assert!(
+                unwritable
+                    .save(&preferences(), &agents_preferences())
+                    .is_err()
+            );
             assert!(!unwritable.path.exists());
         }
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();

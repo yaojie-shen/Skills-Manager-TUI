@@ -1,4 +1,4 @@
-//! Exercise Library view-menu routing through the application, where global
+//! Exercise Library and Agents view-state persistence and Library view-menu routing through the application, where global
 //! shortcuts, tabs and the sync button could otherwise receive the same event.
 
 use super::*;
@@ -54,6 +54,7 @@ fn incompatible_state_is_unchanged_until_a_main_library_preference_changes() {
             .unwrap()
             .load()
             .unwrap()
+            .0
             .layout,
         Some(skills::config::UiLayout::List)
     );
@@ -78,7 +79,7 @@ fn view_preferences_restore_without_library_writes_or_transient_state() {
     };
     Store::new(path.clone(), root.path())
         .unwrap()
-        .save(&expected)
+        .save(&expected, &first.view_preferences().1)
         .unwrap();
     first.enable_view_state(Store::new(path.clone(), root.path()).unwrap());
     assert_eq!(first.library_preferences(), expected);
@@ -120,6 +121,7 @@ fn view_preferences_restore_without_library_writes_or_transient_state() {
             .unwrap()
             .load()
             .unwrap()
+            .0
             .layout,
         Some(skills::config::UiLayout::Compact)
     );
@@ -166,6 +168,7 @@ fn view_menu_and_collapse_changes_save_but_startup_and_typing_do_not() {
             .unwrap()
             .load()
             .unwrap()
+            .0
             .layout,
         Some(skills::config::UiLayout::List)
     );
@@ -184,6 +187,7 @@ fn view_menu_and_collapse_changes_save_but_startup_and_typing_do_not() {
             .unwrap()
             .load()
             .unwrap()
+            .0
             .collapsed
             .contains(&GroupId::Local)
     );
@@ -217,6 +221,11 @@ fn missing_override_tracks_config_and_scoped_selection_layout_is_not_persisted()
         skills::config::UiLayout::List
     );
     assert_eq!(app.library_preferences().layout, None);
+    assert_eq!(app.view_preferences().1.layout, None);
+    assert_eq!(
+        app.settings.layout_for(LayoutScope::Agents),
+        skills::config::UiLayout::List
+    );
     assert!(!path.exists());
     let ctx = Ctx {
         ws: &app.ws,
@@ -272,8 +281,180 @@ fn view_state_io_failures_leave_app_usable_and_retry_after_recovery() {
             .unwrap()
             .load()
             .unwrap()
+            .0
             .layout,
         Some(skills::config::UiLayout::Grid)
+    );
+}
+
+#[test]
+fn agents_preferences_persist_across_sessions_independently_of_library() {
+    use crate::tui::view_state::{Preferences, Store};
+    use crate::tui::views::search::organization::{GroupId, GroupMode, GroupOrder, SortMode};
+    use skills::config::{AgentConfig, UiLayout};
+    let (root, mut first) = app();
+    let state = skills::ops::DownloadDir::new("agents-app-view-state").unwrap();
+    let path = state.path().join("view-state.toml");
+    let target = state.path().join("agent");
+    std::fs::create_dir_all(target.join("owned")).unwrap();
+    std::fs::write(
+        target.join("owned/SKILL.md"),
+        "---\nname: owned\ndescription: Own tools\n---\nBody",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.path().join("sample"), target.join("sample")).unwrap();
+    first.ws.config.agents = vec![AgentConfig {
+        key: "sample-agent".into(),
+        name: "Sample Agent".into(),
+        skills_dir: target.display().to_string(),
+    }];
+    first.ws.inventory_products = Some(["sample-agent".into()].into());
+    first.ws.config.save(root.path()).unwrap();
+    first.snap = first.ws.scan().unwrap();
+    first.on_snapshot();
+    let config_before = std::fs::read(root.path().join(".skills-meta/config.toml")).unwrap();
+    first.enable_view_state(Store::new(path.clone(), root.path()).unwrap());
+    let library = first.library_preferences();
+    assert_eq!(
+        first.view_preferences().1,
+        Preferences {
+            grouping: GroupMode::Preset,
+            ..Preferences::default()
+        }
+    );
+    first.apply(Action::SwitchTab(Tab::Agents));
+    first.enter_page();
+    draw(&mut first);
+    first.handle(Msg::Tick);
+    assert!(!path.exists());
+    assert!(!path.with_file_name("view-state.lock").exists());
+    for code in [
+        KeyCode::F(2),
+        KeyCode::End, // Compact
+        KeyCode::Right,
+        KeyCode::Home,
+        KeyCode::Down,
+        KeyCode::Down, // Repository
+        KeyCode::Right,
+        KeyCode::End, // Path descending
+        KeyCode::Right,
+        KeyCode::End, // Count
+        KeyCode::Esc,
+        KeyCode::Down, // scopes
+        KeyCode::Down, // filter band
+        KeyCode::Char('/'),
+        KeyCode::Esc, // focus entries
+    ] {
+        key(&mut first, code, KeyModifiers::NONE);
+    }
+    draw(&mut first);
+    key(&mut first, KeyCode::Left, KeyModifiers::CONTROL);
+    let agents = first.view_preferences().1;
+    assert_eq!(agents.layout, Some(UiLayout::Compact));
+    assert_eq!(agents.grouping, GroupMode::Repository);
+    assert_eq!(agents.sorting, SortMode::PathDesc);
+    assert_eq!(agents.group_order, GroupOrder::Count);
+    assert!(agents.collapsed.contains(&GroupId::AgentOwned));
+    #[cfg(unix)]
+    assert!(agents.collapsed.contains(&GroupId::Local));
+    assert_eq!(first.library_preferences(), library);
+    assert_eq!(
+        Store::new(path.clone(), root.path())
+            .unwrap()
+            .load()
+            .unwrap(),
+        (library.clone(), agents.clone())
+    );
+    assert!(first.pending_writes.is_empty());
+    assert!(first.root_tasks_running.is_empty());
+    assert_eq!(
+        std::fs::read(root.path().join(".skills-meta/config.toml")).unwrap(),
+        config_before
+    );
+
+    let (tx, _) = std::sync::mpsc::channel();
+    let mut reopened = App::new_with_launch_directory(
+        Workspace::open(root.path()).unwrap(),
+        tx,
+        Some(root.path()),
+    )
+    .unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let lock = path.with_file_name("view-state.lock");
+    std::fs::remove_file(&lock).unwrap();
+    reopened.ws.inventory_products = Some(["sample-agent".into()].into());
+    reopened.on_snapshot();
+    reopened.enable_view_state(Store::new(path.clone(), root.path()).unwrap());
+    reopened.apply(Action::SwitchTab(Tab::Agents));
+    draw(&mut reopened);
+    reopened.handle(Msg::Tick);
+    assert_eq!(
+        reopened.view_preferences(),
+        (library.clone(), agents.clone())
+    );
+    assert_eq!(
+        reopened.settings.layout_for(LayoutScope::Agents),
+        UiLayout::Compact
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!lock.exists(), "startup and no-op events never save");
+
+    reopened.apply(Action::SwitchTab(Tab::Search));
+    reopened.enter_page();
+    for code in [
+        KeyCode::F(2),
+        KeyCode::End,
+        KeyCode::Right,
+        KeyCode::End,
+        KeyCode::Esc,
+    ] {
+        key(&mut reopened, code, KeyModifiers::NONE);
+    }
+    assert_eq!(reopened.library_preferences().grouping, GroupMode::Preset);
+    assert_ne!(reopened.library_preferences(), library);
+    assert_eq!(reopened.view_preferences().1, agents);
+    assert_eq!(
+        Store::new(path, root.path()).unwrap().load().unwrap(),
+        reopened.view_preferences()
+    );
+}
+
+#[test]
+fn agents_io_failures_share_one_notice_and_remain_usable() {
+    use crate::tui::view_state::Store;
+    use skills::config::UiLayout;
+    let (root, mut app) = app();
+    let state = skills::ops::DownloadDir::new("agents-view-state-failure").unwrap();
+    let path = state.path().join("view-state.toml");
+    std::fs::create_dir(&path).unwrap();
+    app.enable_view_state(Store::new(path.clone(), root.path()).unwrap());
+    app.apply(Action::SwitchTab(Tab::Agents));
+    for (scope, layout) in [
+        (LayoutScope::Agents, UiLayout::List),
+        (LayoutScope::Agents, UiLayout::Compact),
+        (LayoutScope::Library, UiLayout::List),
+    ] {
+        app.apply(Action::SetLayout { scope, layout });
+        assert_eq!(app.settings.layout_for(scope), layout);
+        assert!(app.view_state_error_reported);
+        assert_eq!(
+            draw(&mut app)
+                .matches("Local view preferences unavailable")
+                .count(),
+            1
+        );
+    }
+    assert!(path.is_dir());
+    std::fs::remove_dir(&path).unwrap();
+    app.apply(Action::SetLayout {
+        scope: LayoutScope::Agents,
+        layout: UiLayout::Grid,
+    });
+    assert!(!app.view_state_error_reported);
+    assert_eq!(
+        Store::new(path, root.path()).unwrap().load().unwrap(),
+        app.view_preferences()
     );
 }
 

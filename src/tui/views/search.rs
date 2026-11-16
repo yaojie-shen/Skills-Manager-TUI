@@ -5,12 +5,14 @@
 //! tag and preset projections may repeat display rows for one hit. Embedded
 //! panels keep their existing flat grid. Organization uses only the current
 //! snapshot and never performs I/O, rebuilds the search index or writes config.
+//! Organization, grouped geometry, headers and View controls are shared helpers;
+//! this page supplies its own source items, totals and focus styles.
 mod context;
-mod grouped_grid;
+pub(crate) mod grouped_grid;
 pub(crate) mod organization;
 #[cfg(test)]
 mod organization_tests;
-mod view_menu;
+pub(crate) mod view_menu;
 use crate::tui::components::choice_footer::{self, ChoiceEvent, ChoiceFocus};
 use crate::tui::components::context_menu::{Command, Request, Target};
 
@@ -28,14 +30,14 @@ use crate::tui::event::Task;
 use crate::tui::modal::Modal;
 use crate::tui::settings::LayoutScope;
 use crate::tui::widgets::{
-    CardGrid, Input, ScrollTrack, fit, render_vertical_scrollbar, scrollbar_gutter, width,
+    CardGrid, Input, ScrollTrack, render_vertical_scrollbar, scrollbar_gutter,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use grouped_grid::{Entry as GroupedEntry, GroupedGrid};
-use organization::{GroupId, GroupMode, GroupOrder, Organized, SortMode};
+use grouped_grid::{Entry as GroupedEntry, GroupedGrid, draw_group_header};
+use organization::{GroupId, GroupMode, GroupOrder, Item, Organized, SortMode};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use skills::config::UiLayout;
@@ -43,20 +45,16 @@ use skills::ops::edit;
 use skills::reconcile::{SkillRecord, SkillStatus};
 use skills::search::{Hit, Query, Searcher};
 use std::collections::{BTreeMap, BTreeSet};
-use view_menu::{Choice as ViewChoice, Event as ViewMenuEvent, Section as ViewSection, ViewMenu};
+use view_menu::{
+    Choice as ViewChoice, Event as ViewMenuEvent, Section as ViewSection, ViewControl, ViewMenu,
+    draw_view_controls,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Input,
     List,
     Preview,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ViewControl {
-    View,
-    CollapseAll,
-    ExpandAll,
 }
 
 /// Configuration shared by embedded Library panels. Hosts own navigation and
@@ -914,9 +912,26 @@ impl SearchView {
         if !self.is_library() {
             return;
         }
+        let items: Vec<_> = self
+            .hits
+            .iter()
+            .map(|hit| {
+                let record = &ctx.snap.skills[hit.index];
+                Item {
+                    record: Some(record),
+                    score: hit.score,
+                    name: crate::tui::components::skill::display_name(record),
+                    key: &record.key,
+                }
+            })
+            .collect();
         self.organized = Organized::build(
-            &self.hits,
-            &ctx.snap.skills,
+            &items,
+            ctx.snap
+                .skills
+                .iter()
+                .filter(|record| record.status.is_browsable())
+                .map(Some),
             &ctx.snap.repositories,
             self.organization.grouping,
             self.organization.sorting,
@@ -1288,41 +1303,9 @@ impl SearchView {
 /// Drawing, split by band. `draw` itself only decides which of these run.
 impl SearchView {
     fn draw_view_controls(&mut self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        if area.is_empty() || area.width < 12 {
-            return;
-        }
         let th = &ctx.settings.theme;
         let active = self.panel_active && self.focus == Focus::List;
         let border = Style::default().fg(if active { th.border_focus } else { th.border });
-        frame.render_widget(
-            Paragraph::new("─".repeat(area.width as usize)).style(border),
-            area,
-        );
-
-        let grouped = !self.organized.groups.is_empty();
-        let mut controls = Vec::new();
-        let triangle_controls_width = width("▸") + 1 + width("▾") + 1 + width(" View ");
-        let grouped_title_width = width(" skills · by repository");
-        if grouped && usize::from(area.width) >= grouped_title_width + 1 + triangle_controls_width {
-            if area.width >= 70 {
-                controls.push((ViewControl::CollapseAll, " Collapse all "));
-                controls.push((ViewControl::ExpandAll, " Expand all "));
-            } else if area.width >= 52 {
-                controls.push((ViewControl::CollapseAll, " ▸ All "));
-                controls.push((ViewControl::ExpandAll, " ▾ All "));
-            } else {
-                controls.push((ViewControl::CollapseAll, "▸"));
-                controls.push((ViewControl::ExpandAll, "▾"));
-            }
-        }
-        controls.push((ViewControl::View, " View "));
-        let controls_width: u16 = controls
-            .iter()
-            .map(|(_, label)| width(label) as u16)
-            .sum::<u16>()
-            + controls.len().saturating_sub(1) as u16;
-        let mut x = area.right().saturating_sub(controls_width);
-        let title_width = x.saturating_sub(area.x + 1);
         let grouping = self
             .organization
             .grouping
@@ -1333,24 +1316,15 @@ impl SearchView {
             GroupMode::Preset => " · by preset",
             GroupMode::Auto | GroupMode::None => "",
         };
-        let title = fit(&format!(" skills{subtitle} "), title_width as usize);
-        frame.render_widget(
-            Paragraph::new(Span::styled(title, th.dim())),
-            Rect::new(area.x, area.y, title_width, 1),
+        self.view_buttons = draw_view_controls(
+            frame,
+            area,
+            Line::from(Span::styled(format!(" skills{subtitle} "), th.dim())),
+            border,
+            !self.organized.groups.is_empty(),
+            |control| self.control_enabled(control),
+            th,
         );
-        for (control, label) in controls {
-            let w = width(label) as u16;
-            let rect = Rect::new(x, area.y, w, 1);
-            let enabled = self.control_enabled(control);
-            let style = if !enabled {
-                th.dim().add_modifier(Modifier::DIM)
-            } else {
-                Style::default().fg(ratatui::style::Color::Reset)
-            };
-            frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
-            self.view_buttons.push((rect, control));
-            x = rect.right().saturating_add(1);
-        }
     }
 
     fn input_title(&self, ctx: &Ctx) -> Line<'static> {
@@ -1635,27 +1609,16 @@ impl SearchView {
                 GroupedEntry::Header { group } => {
                     let model = &self.organized.groups[group];
                     let collapsed = self.collapsed.contains(&model.id);
-                    let marker = if collapsed { "▸" } else { "▾" };
                     let style = if selected == Some(entry_index) {
                         if self.focus == Focus::List && self.choice_focus == ChoiceFocus::List {
-                            th.selected()
+                            Some(th.selected())
                         } else {
-                            th.selected_unfocused()
+                            Some(th.selected_unfocused())
                         }
                     } else {
-                        Style::default()
+                        None
                     };
-                    let secondary = if selected == Some(entry_index) {
-                        Style::default()
-                    } else {
-                        th.dim()
-                    };
-                    let line = Line::from(vec![
-                        Span::styled(format!(" {marker} "), secondary),
-                        Span::styled(model.title.clone(), th.bold()),
-                        Span::styled(format!("  {}/{}", model.hits.len(), model.total), secondary),
-                    ]);
-                    f.render_widget(Paragraph::new(line).style(style), cell);
+                    draw_group_header(f, cell, model, collapsed, style, th);
                 }
                 GroupedEntry::Skill { hit, .. } => {
                     let Some(search_hit) = self.hits.get(hit) else {

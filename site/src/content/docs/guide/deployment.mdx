@@ -79,6 +79,8 @@ A deployment is a live link to the Library. Edits made through the link change t
 
 On the TUI Agents page, select an Agent, a scope, and a deployment group. Activating an empty or partially deployed group deploys all its members. Activating a fully deployed group undeploys them. A `0/0` group does nothing, and expanding `+N` only reveals hidden groups.
 
+The skills panel defaults to grouping by preset. Its **View** button or `F2` offers layout, grouping, sorting, and group order; group headers fold individually, and the border controls or `Ctrl+←` / `Ctrl+→` collapse or expand all groups. Agent-owned entries stay last in **The agent’s own** group. These options are remembered across sessions, shared across agents and scopes, and independent of the Library’s View options. `F2` replaces a preview or completion popup; close the deployment matrix or group popup before opening View.
+
 Agent-only deployment changes do not trigger root Git backup. [Health and repair](../health/) covers broken, shadow, and foreign entries; [root backup and sync](../sync/) covers Library mutations.
 
 ## Choose deployment conflicts

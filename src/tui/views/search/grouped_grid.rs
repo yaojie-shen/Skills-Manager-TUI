@@ -1,17 +1,25 @@
-//! Geometry for Library organization rows.
+//! Geometry and group-header rendering shared by skill panels.
 //!
 //! Headers occupy one full-width terminal row. Skill rows preserve the normal
 //! card/list cell height and column count. Scrolling is measured in terminal
 //! rows so rendering, pointer hit tests and the scrollbar share one model.
+//! Skill entries index the caller's unique items; header rendering takes its
+//! selection style from the caller and never consults page focus state.
 
 use std::collections::BTreeSet;
 
+use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 
-use super::organization::{GroupId, Organized};
+use crate::tui::theme::Theme;
+
+use super::organization::{Group, GroupId, Organized};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Entry {
+pub(crate) enum Entry {
     Header { group: usize },
     Skill { hit: usize, group: Option<GroupId> },
 }
@@ -24,7 +32,7 @@ struct Row {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(super) struct GroupedGrid {
+pub(crate) struct GroupedGrid {
     pub entries: Vec<Entry>,
     rows: Vec<Row>,
     entry_rows: Vec<usize>,
@@ -41,7 +49,7 @@ pub(super) struct GroupedGrid {
 }
 
 impl GroupedGrid {
-    pub(super) fn rebuild(&mut self, organized: &Organized, collapsed: &BTreeSet<GroupId>) {
+    pub(crate) fn rebuild(&mut self, organized: &Organized, collapsed: &BTreeSet<GroupId>) {
         self.entries.clear();
         // Rows and cells describe the previous projection. Key input can arrive
         // before the next draw, so make that stale geometry visibly unavailable.
@@ -73,7 +81,7 @@ impl GroupedGrid {
         self.selected = self.selected.filter(|&index| index < self.entries.len());
     }
 
-    pub(super) fn layout(&mut self, area: Rect, cols: usize, cell_height: u16, gap: u16) {
+    pub(crate) fn layout(&mut self, area: Rect, cols: usize, cell_height: u16, gap: u16) {
         self.area = area;
         self.cols = cols.max(1);
         self.cell_height = cell_height.max(1);
@@ -178,32 +186,32 @@ impl GroupedGrid {
         }
     }
 
-    pub(super) fn selected(&self) -> Option<usize> {
+    pub(crate) fn selected(&self) -> Option<usize> {
         self.selected
     }
 
-    pub(super) fn select(&mut self, selected: Option<usize>) {
+    pub(crate) fn select(&mut self, selected: Option<usize>) {
         self.selected = selected.filter(|&index| index < self.entries.len());
     }
 
-    pub(super) fn selected_entry(&self) -> Option<&Entry> {
+    pub(crate) fn selected_entry(&self) -> Option<&Entry> {
         self.selected.and_then(|index| self.entries.get(index))
     }
 
-    pub(super) fn selected_hit(&self) -> Option<usize> {
+    pub(crate) fn selected_hit(&self) -> Option<usize> {
         match self.selected_entry()? {
             Entry::Skill { hit, .. } => Some(*hit),
             Entry::Header { .. } => None,
         }
     }
 
-    pub(super) fn first_skill(&self) -> Option<usize> {
+    pub(crate) fn first_skill(&self) -> Option<usize> {
         self.entries
             .iter()
             .position(|entry| matches!(entry, Entry::Skill { .. }))
     }
 
-    pub(super) fn find_skill(&self, hit: usize, preferred: Option<&GroupId>) -> Option<usize> {
+    pub(crate) fn find_skill(&self, hit: usize, preferred: Option<&GroupId>) -> Option<usize> {
         self.entries
             .iter()
             .position(|entry| matches!(entry, Entry::Skill { hit: value, group } if *value == hit && group.as_ref() == preferred))
@@ -214,7 +222,7 @@ impl GroupedGrid {
             })
     }
 
-    pub(super) fn move_linear(&mut self, delta: i32) {
+    pub(crate) fn move_linear(&mut self, delta: i32) {
         if self.entries.is_empty() {
             self.selected = None;
             return;
@@ -223,7 +231,7 @@ impl GroupedGrid {
         self.selected = Some((current + delta).clamp(0, self.entries.len() as i32 - 1) as usize);
     }
 
-    pub(super) fn move_vertical(&mut self, delta: i32) {
+    pub(crate) fn move_vertical(&mut self, delta: i32) {
         let Some(selected) = self.selected else {
             self.selected = self
                 .first_skill()
@@ -252,15 +260,15 @@ impl GroupedGrid {
             .copied();
     }
 
-    pub(super) fn first(&mut self) {
+    pub(crate) fn first(&mut self) {
         self.selected = (!self.entries.is_empty()).then_some(0);
     }
 
-    pub(super) fn last(&mut self) {
+    pub(crate) fn last(&mut self) {
         self.selected = self.entries.len().checked_sub(1);
     }
 
-    pub(super) fn page(&self) -> i32 {
+    pub(crate) fn page(&self) -> i32 {
         self.rows
             .iter()
             .filter(|row| {
@@ -271,27 +279,27 @@ impl GroupedGrid {
             .max(1) as i32
     }
 
-    pub(super) fn cell(&self, entry: usize) -> Option<Rect> {
+    pub(crate) fn cell(&self, entry: usize) -> Option<Rect> {
         self.cells.get(entry).copied().flatten()
     }
 
-    pub(super) fn top_clip(&self, entry: usize) -> u16 {
+    pub(crate) fn top_clip(&self, entry: usize) -> u16 {
         self.top_clips.get(entry).copied().unwrap_or(0)
     }
 
-    pub(super) fn visible_entries(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn visible_entries(&self) -> impl Iterator<Item = usize> + '_ {
         self.cells
             .iter()
             .enumerate()
             .filter_map(|(index, cell)| cell.map(|_| index))
     }
 
-    pub(super) fn hit(&self, x: u16, y: u16) -> Option<usize> {
+    pub(crate) fn hit(&self, x: u16, y: u16) -> Option<usize> {
         self.visible_entries()
             .find(|&entry| self.cells[entry].is_some_and(|rect| rect.contains((x, y).into())))
     }
 
-    pub(super) fn click(&mut self, x: u16, y: u16) -> Option<(usize, bool)> {
+    pub(crate) fn click(&mut self, x: u16, y: u16) -> Option<(usize, bool)> {
         let entry = self.hit(x, y)?;
         let now = std::time::Instant::now();
         let double = matches!(self.last_click, Some((time, previous)) if previous == entry && now.duration_since(time).as_millis() < 400);
@@ -300,19 +308,19 @@ impl GroupedGrid {
         Some((entry, double))
     }
 
-    pub(super) fn total_height(&self) -> usize {
+    pub(crate) fn total_height(&self) -> usize {
         self.total_height
     }
 
-    pub(super) fn visible_height(&self) -> usize {
+    pub(crate) fn visible_height(&self) -> usize {
         self.area.height as usize
     }
 
-    pub(super) fn offset(&self) -> usize {
+    pub(crate) fn offset(&self) -> usize {
         self.offset
     }
 
-    pub(super) fn scroll_to(&mut self, offset: usize) {
+    pub(crate) fn scroll_to(&mut self, offset: usize) {
         self.offset = offset.min(self.total_height.saturating_sub(self.area.height as usize));
         if let Some((index, _)) = self
             .rows
@@ -326,9 +334,35 @@ impl GroupedGrid {
         self.compute_cells();
     }
 
-    pub(super) fn cols(&self) -> usize {
+    pub(crate) fn cols(&self) -> usize {
         self.cols
     }
+}
+
+/// `Some(style)` selects the header; `None` leaves its secondary text dimmed.
+pub(crate) fn draw_group_header(
+    frame: &mut Frame,
+    area: Rect,
+    group: &Group,
+    collapsed: bool,
+    selection: Option<Style>,
+    theme: &Theme,
+) {
+    let marker = if collapsed { "▸" } else { "▾" };
+    let secondary = if selection.is_some() {
+        Style::default()
+    } else {
+        theme.dim()
+    };
+    let line = Line::from(vec![
+        Span::styled(format!(" {marker} "), secondary),
+        Span::styled(group.title.clone(), theme.bold()),
+        Span::styled(format!("  {}/{}", group.hits.len(), group.total), secondary),
+    ]);
+    frame.render_widget(
+        Paragraph::new(line).style(selection.unwrap_or_default()),
+        area,
+    );
 }
 
 #[cfg(test)]

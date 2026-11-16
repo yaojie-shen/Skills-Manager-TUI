@@ -3,7 +3,8 @@
 //! `Config` owns the file format and its user-editable defaults. This module adds
 //! application defaults and session overrides, without reading files or knowing
 //! about pages. The app resolves settings when configuration changes; components
-//! consume these values instead of choosing their own defaults.
+//! consume these values instead of choosing their own defaults. Only the Library
+//! and Agents layout overrides may be restored and saved by the app.
 
 use super::theme::Theme;
 use skills::config::{Config, Icons, PillCaps, SearchConfig, UiLayout};
@@ -35,7 +36,7 @@ impl LayoutScope {
 
 /// Only user preferences belong here. Queries, cursors and selection state
 /// remain with the controls that own them. The app may persist only the explicit
-/// main-Library layout override; other scopes remain session-only.
+/// Library and Agents layout overrides; other scopes remain session-only.
 #[derive(Debug, Clone, Default)]
 pub struct SessionSettings {
     layouts: [Option<UiLayout>; 5],
@@ -48,6 +49,14 @@ impl SessionSettings {
 
     pub(crate) fn restore_library_layout(&mut self, layout: Option<UiLayout>) {
         self.layouts[LayoutScope::Library.index()] = layout;
+    }
+
+    pub(crate) fn agents_layout(&self) -> Option<UiLayout> {
+        self.layouts[LayoutScope::Agents.index()]
+    }
+
+    pub(crate) fn restore_agents_layout(&mut self, layout: Option<UiLayout>) {
+        self.layouts[LayoutScope::Agents.index()] = layout;
     }
 
     pub fn set_layout(&mut self, scope: LayoutScope, layout: UiLayout) {

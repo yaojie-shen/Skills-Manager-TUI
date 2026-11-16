@@ -1,7 +1,8 @@
-//! Compact, categorized controls for the session-only Library organization view.
+//! Border controls and categorized View menus shared by skill panels.
 //!
 //! The popup shows one category at a time. Its state and rows are derived from
-//! the current snapshot-backed SearchView model; it never reads or writes disk.
+//! caller's current snapshot-backed organization model; they never read or write disk.
+//! Callers own title styling, focus and enabled-state policy for border controls.
 //! Filled tabs identify the category, a pointer and row highlight identify the
 //! keyboard choice, and independently coloured markers identify applied settings.
 //! Navigating settings applies them immediately without closing the popup;
@@ -23,7 +24,7 @@ use crate::tui::widgets::{PopupSurface, fit, width};
 use super::organization::{GroupMode, GroupOrder, SortMode};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Section {
+pub(crate) enum Section {
     #[default]
     Layout,
     Group,
@@ -81,7 +82,7 @@ impl Section {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Choice {
+pub(crate) enum Choice {
     Layout(UiLayout),
     Group(GroupMode),
     Sort(SortMode),
@@ -100,7 +101,7 @@ impl Choice {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct MenuRow {
+pub(crate) struct MenuRow {
     label: &'static str,
     choice: Choice,
     current: bool,
@@ -108,29 +109,29 @@ pub(super) struct MenuRow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Event {
+pub(crate) enum Event {
     Stay,
     Close,
     Change(Choice),
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ViewMenu {
+pub(crate) struct ViewMenu {
     open: bool,
     section: Section,
     selected: usize,
     offset: usize,
-    pub(super) rect: Rect,
+    pub(crate) rect: Rect,
     tab_rects: Vec<(Rect, Section)>,
     row_rects: Vec<(Rect, usize)>,
 }
 
 impl ViewMenu {
-    pub(super) fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         self.open
     }
 
-    pub(super) fn section(&self) -> Section {
+    pub(crate) fn section(&self) -> Section {
         self.section
     }
 
@@ -140,7 +141,7 @@ impl ViewMenu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn open(
+    pub(crate) fn open(
         &mut self,
         section: Section,
         layout: UiLayout,
@@ -161,14 +162,14 @@ impl ViewMenu {
         self.select_default(&rows);
     }
 
-    pub(super) fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.open = false;
         self.rect = Rect::default();
         self.tab_rects.clear();
         self.row_rects.clear();
     }
 
-    pub(super) fn key(&mut self, key: KeyEvent, rows: &[MenuRow]) -> Event {
+    pub(crate) fn key(&mut self, key: KeyEvent, rows: &[MenuRow]) -> Event {
         let previous = self.selected;
         match key.code {
             KeyCode::Esc | KeyCode::F(2) => {
@@ -289,7 +290,7 @@ impl ViewMenu {
         self.selected = active[next];
     }
 
-    pub(super) fn mouse(&mut self, event: MouseEvent, rows: &[MenuRow]) -> Event {
+    pub(crate) fn mouse(&mut self, event: MouseEvent, rows: &[MenuRow]) -> Event {
         match crate::tui::widgets::popup_mouse(event, self.rect) {
             crate::tui::widgets::PopupMouse::OutsidePress => {
                 self.close();
@@ -349,7 +350,7 @@ impl ViewMenu {
         self.selection_change(previous, rows)
     }
 
-    pub(super) fn draw(
+    pub(crate) fn draw(
         &mut self,
         frame: &mut Frame,
         area: Rect,
@@ -662,7 +663,7 @@ fn display_rows(rows: &[MenuRow], section: Section) -> Vec<DisplayRow> {
     display
 }
 
-pub(super) fn menu_rows(
+pub(crate) fn menu_rows(
     layout: UiLayout,
     grouping: GroupMode,
     sorting: SortMode,
@@ -732,6 +733,99 @@ fn tag_available(rows: &[MenuRow]) -> bool {
         .any(|row| matches!(row.choice, Choice::Group(GroupMode::Tag)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ViewControl {
+    View,
+    CollapseAll,
+    ExpandAll,
+}
+
+/// Draw the one-row border strip and return its clickable control rectangles.
+pub(crate) fn draw_view_controls(
+    frame: &mut Frame,
+    area: Rect,
+    mut title: Line<'_>,
+    border: Style,
+    grouped: bool,
+    enabled: impl Fn(ViewControl) -> bool,
+    th: &Theme,
+) -> Vec<(Rect, ViewControl)> {
+    if area.is_empty() || area.width < 12 {
+        return Vec::new();
+    }
+    frame.render_widget(
+        Paragraph::new("─".repeat(area.width as usize)).style(border),
+        area,
+    );
+
+    let mut controls = Vec::new();
+    let triangle_controls_width = width("▸") + 1 + width("▾") + 1 + width(" View ");
+    let grouped_title_width = width(" skills · by repository");
+    if grouped && usize::from(area.width) >= grouped_title_width + 1 + triangle_controls_width {
+        if area.width >= 70 {
+            controls.push((ViewControl::CollapseAll, " Collapse all "));
+            controls.push((ViewControl::ExpandAll, " Expand all "));
+        } else if area.width >= 52 {
+            controls.push((ViewControl::CollapseAll, " ▸ All "));
+            controls.push((ViewControl::ExpandAll, " ▾ All "));
+        } else {
+            controls.push((ViewControl::CollapseAll, "▸"));
+            controls.push((ViewControl::ExpandAll, "▾"));
+        }
+    }
+    controls.push((ViewControl::View, " View "));
+    let controls_width: u16 = controls
+        .iter()
+        .map(|(_, label)| width(label) as u16)
+        .sum::<u16>()
+        + controls.len().saturating_sub(1) as u16;
+    let mut x = area.right().saturating_sub(controls_width);
+    let title_width = x.saturating_sub(area.x + 1);
+    // Fit the full title before splitting it back into spans, retaining the
+    // caller's styles and the same grapheme-safe ellipsis as plain titles.
+    let text: String = title
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    if width(&text) > title_width as usize {
+        let fitted = fit(&text, title_width as usize);
+        let mut remaining = fitted.strip_suffix('…').unwrap_or(&fitted).len();
+        let mut spans = Vec::new();
+        for span in &title.spans {
+            let take = remaining.min(span.content.len());
+            spans.push(Span::styled(span.content[..take].to_owned(), span.style));
+            remaining -= take;
+            if remaining == 0 {
+                if fitted.ends_with('…') {
+                    spans.push(Span::styled("…", span.style));
+                }
+                break;
+            }
+        }
+        title.spans = spans;
+    }
+    frame.render_widget(
+        Paragraph::new(title),
+        Rect::new(area.x, area.y, title_width, 1),
+    );
+    let mut buttons = Vec::new();
+    for (control, label) in controls {
+        let w = width(label) as u16;
+        let rect = Rect::new(x, area.y, w, 1);
+        let enabled = enabled(control);
+        let style = if !enabled {
+            th.dim().add_modifier(Modifier::DIM)
+        } else {
+            Style::default().fg(ratatui::style::Color::Reset)
+        };
+        frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+        buttons.push((rect, control));
+        x = rect.right().saturating_add(1);
+    }
+    buttons
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,6 +841,59 @@ mod tests {
             true,
             false,
         )
+    }
+
+    #[test]
+    fn border_controls_preserve_styled_titles_and_caller_enabled_states() {
+        let theme = Theme::default();
+        for width in [12, 24, 34, 52, 70, 120] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            let title = Line::from(vec![
+                Span::raw(" skills · "),
+                Span::styled("53 linked 工具工具工具工具工具工具", theme.skill_count()),
+            ]);
+            let text: String = title
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            let mut buttons = Vec::new();
+            terminal
+                .draw(|frame| {
+                    buttons = draw_view_controls(
+                        frame,
+                        frame.area(),
+                        title.clone(),
+                        theme.bold(),
+                        true,
+                        |control| control != ViewControl::CollapseAll,
+                        &theme,
+                    );
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let available = buttons[0].0.x.saturating_sub(1);
+            let expected = fit(&text, available as usize);
+            let rendered: String = (0..available)
+                .filter_map(|x| {
+                    let symbol = buffer[(x, 0)].symbol();
+                    (symbol != " ").then_some(symbol)
+                })
+                .collect();
+            assert_eq!(rendered.trim_end_matches('─'), expected.replace(' ', ""));
+            let count_x = crate::tui::widgets::width(" skills · ") as u16;
+            if available > count_x {
+                assert_eq!(buffer[(count_x, 0)].symbol(), "5");
+                assert_eq!(buffer[(count_x, 0)].fg, theme.skill_count);
+            }
+            for (rect, control) in buttons {
+                assert!(rect.right() <= width);
+                assert_eq!(
+                    buffer[(rect.x, 0)].modifier.contains(Modifier::DIM),
+                    control == ViewControl::CollapseAll
+                );
+            }
+        }
     }
 
     #[test]

@@ -4,8 +4,8 @@
 //! input first. Terminal close defers its fresh scan until existing writes/tasks
 //! finish, so it cannot publish a mid-write inventory or clear their read cache.
 //! Constructors never enable local view-state I/O. Only the main TUI opts in;
-//! narrow preference changes save locally at dispatch/action boundaries, without
-//! Library mutations, metadata writes or automatic sync scheduling.
+//! Library and Agents preference changes save locally at dispatch/action boundaries,
+//! without Library mutations, metadata writes or automatic sync scheduling.
 
 use super::event::{Msg, Task, TaskOutput, WriteWork, spawn_sync_status, spawn_task, spawn_write};
 use super::keymap;
@@ -522,9 +522,9 @@ impl App {
 
     pub(crate) fn enable_view_state(&mut self, store: super::view_state::Store) {
         match store.load() {
-            Ok(preferences) => {
-                self.session_settings
-                    .restore_library_layout(preferences.layout);
+            Ok((library, agents)) => {
+                self.session_settings.restore_library_layout(library.layout);
+                self.session_settings.restore_agents_layout(agents.layout);
                 self.settings
                     .reload(&self.ws.config, &self.session_settings);
                 let ctx = Ctx {
@@ -532,7 +532,8 @@ impl App {
                     snap: &self.snap,
                     settings: &self.settings,
                 };
-                self.search.restore_preferences(&preferences, &ctx);
+                self.search.restore_preferences(&library, &ctx);
+                self.agents.restore_preferences(&agents, &ctx);
             }
             Err(error) => self.report_view_state_error(error),
         }
@@ -542,6 +543,19 @@ impl App {
     fn library_preferences(&self) -> super::view_state::Preferences {
         self.search
             .preferences(self.session_settings.library_layout())
+    }
+
+    fn view_preferences(
+        &self,
+    ) -> (
+        super::view_state::Preferences,
+        super::view_state::Preferences,
+    ) {
+        (
+            self.library_preferences(),
+            self.agents
+                .preferences(self.session_settings.agents_layout()),
+        )
     }
 
     fn report_view_state_error(&mut self, error: anyhow::Error) {
@@ -554,12 +568,18 @@ impl App {
         }
     }
 
-    fn save_view_preferences(&mut self, before: super::view_state::Preferences) {
-        let after = self.library_preferences();
+    fn save_view_preferences(
+        &mut self,
+        before: (
+            super::view_state::Preferences,
+            super::view_state::Preferences,
+        ),
+    ) {
+        let after = self.view_preferences();
         if before != after
             && let Some(store) = &self.view_state
         {
-            match store.save(&after) {
+            match store.save(&after.0, &after.1) {
                 Ok(()) => self.view_state_error_reported = false,
                 Err(error) => self.report_view_state_error(error),
             }
@@ -653,7 +673,7 @@ impl App {
     // ---- messages ---------------------------------------------------------
 
     pub fn handle(&mut self, msg: Msg) {
-        let before = self.view_state.as_ref().map(|_| self.library_preferences());
+        let before = self.view_state.as_ref().map(|_| self.view_preferences());
         self.preference_dispatch = true;
         self.handle_message(msg);
         self.preference_dispatch = false;
@@ -884,6 +904,7 @@ impl App {
             || self.modal.is_some()
             || self.context_menu.is_some()
             || self.command_palette.is_some()
+            || (self.tab == Tab::Agents && self.agents.view_menu_open())
             || (self.tab == Tab::Tags && self.tags.input_focused())
     }
 
@@ -1569,10 +1590,13 @@ impl App {
                 Tab::Repos => self.repos.handle_key(k, &ctx),
             };
         }
-        // Library View is available from the tab strip too. Keep App focus at
+        // Library and Agents View are available from the tab strip too. Keep App focus at
         // its origin: the page overlay owns input/footer until it closes.
         if self.tab == Tab::Search && k.code == KeyCode::F(2) && k.modifiers.is_empty() {
             return self.search.handle_key(k, &ctx);
+        }
+        if self.tab == Tab::Agents && k.code == KeyCode::F(2) && k.modifiers.is_empty() {
+            return self.agents.handle_key(k, &ctx);
         }
         match k.code {
             KeyCode::Char('r') if keymap::control(k, 'r') => {
@@ -2027,7 +2051,7 @@ impl App {
             self.apply_scoped_inner(action, scope);
             return;
         }
-        let before = self.library_preferences();
+        let before = self.view_preferences();
         self.preference_dispatch = true;
         self.apply_scoped_inner(action, scope);
         self.preference_dispatch = false;
@@ -3084,6 +3108,8 @@ impl App {
             }
             if self.tab == Tab::Search {
                 keys.push(("F2", "Library view options"));
+            } else if self.tab == Tab::Agents {
+                keys.push(("F2", "Agents view options"));
             }
         }
         keys.push(("F1", "toggle this contextual help"));
@@ -7565,6 +7591,131 @@ mod context_menu_tests {
     }
 
     #[test]
+    fn agents_flat_top_row_up_routes_to_filter_band() {
+        let (root, mut app) = interactive_app();
+        add_footer_fixture_variants(&root, &mut app);
+        app.apply(Action::SwitchTab(Tab::Agents));
+        app.enter_page();
+        key(&mut app, KeyCode::F(2));
+        key(&mut app, KeyCode::Home); // Grid
+        key(&mut app, KeyCode::Right); // Group
+        key(&mut app, KeyCode::Home); // Auto
+        key(&mut app, KeyCode::Down); // None
+        key(&mut app, KeyCode::Enter);
+        key(&mut app, KeyCode::Down); // scopes
+        key(&mut app, KeyCode::Down); // groups
+        for code in [KeyCode::Up, KeyCode::Char('k')] {
+            for column in 0..2 {
+                if !app.agents.editing() {
+                    key(&mut app, KeyCode::Char('/'));
+                }
+                key(&mut app, KeyCode::Esc); // entries
+                draw_app(&mut app, 120, 36);
+                key(&mut app, KeyCode::Home);
+                for _ in 0..column {
+                    key(&mut app, KeyCode::Right);
+                }
+                assert!(app.footer_hints().contains(&("Enter", "preview")));
+                key(&mut app, code);
+                assert_eq!(app.focus, AppFocus::Page);
+                assert!(
+                    app.footer_hints().contains(&("←→", "filter badge")),
+                    "{code:?}, column {column}"
+                );
+                key(&mut app, KeyCode::Up);
+                assert!(app.agents.editing());
+            }
+        }
+    }
+
+    #[test]
+    fn agents_view_menu_routes_from_tabs_input_and_page_without_sharing_library_options() {
+        use crate::tui::views::search::organization::{GroupMode, SortMode};
+        for origin in [AppFocus::Tabs, AppFocus::Page] {
+            for close in [KeyCode::Esc, KeyCode::Enter, KeyCode::F(2)] {
+                let (_root, mut app) = interactive_app();
+                app.apply(Action::SwitchTab(Tab::Agents));
+                app.focus = origin;
+                draw_app(&mut app, 120, 36);
+                let library = app.library_preferences();
+                key(&mut app, KeyCode::F(2));
+                assert!(app.agents.overlay_open());
+                assert!(app.task_ui_blocked());
+                assert_eq!(app.focus, origin);
+                key(&mut app, KeyCode::End); // Compact applies immediately
+                assert_eq!(
+                    app.settings.layout_for(LayoutScope::Agents),
+                    skills::config::UiLayout::Compact
+                );
+                key(&mut app, KeyCode::Right); // Group
+                key(&mut app, KeyCode::Home); // Auto
+                key(&mut app, KeyCode::Down); // None
+                key(&mut app, KeyCode::Right); // Sort
+                key(&mut app, KeyCode::End); // Path descending (no free text)
+                key(&mut app, close);
+                assert!(!app.agents.overlay_open());
+                assert_eq!(app.focus, origin);
+                assert_eq!(app.library_preferences(), library);
+                let buffer = draw_app(&mut app, 120, 36);
+                let text = buffer;
+                assert!(text.contains(" View ") && !text.contains("by preset"));
+                app.apply(Action::SwitchTab(Tab::Search));
+                let ctx = Ctx {
+                    ws: &app.ws,
+                    snap: &app.snap,
+                    settings: &app.settings,
+                };
+                let mut changed = app.library_preferences();
+                changed.grouping = GroupMode::Tag;
+                changed.sorting = SortMode::NameDesc;
+                app.search.restore_preferences(&changed, &ctx);
+                app.apply(Action::SetLayout {
+                    scope: LayoutScope::Library,
+                    layout: skills::config::UiLayout::List,
+                });
+                app.apply(Action::SwitchTab(Tab::Agents));
+                assert_eq!(
+                    app.settings.layout_for(LayoutScope::Agents),
+                    skills::config::UiLayout::Compact
+                );
+                let buffer = draw_app(&mut app, 120, 36);
+                let text = buffer;
+                assert!(!text.contains("by tag") && !text.contains("by preset"));
+            }
+        }
+        let (_root, mut app) = interactive_app();
+        app.apply(Action::SwitchTab(Tab::Agents));
+        app.enter_page();
+        key(&mut app, KeyCode::Down); // scopes
+        key(&mut app, KeyCode::Down); // groups
+        key(&mut app, KeyCode::Char('/'));
+        assert!(app.agents.editing());
+        key(&mut app, KeyCode::F(2));
+        assert!(app.agents.overlay_open());
+        draw_app(&mut app, 120, 36);
+        assert!(
+            app.footer_hints()
+                .iter()
+                .any(|(_, text)| text.contains("close"))
+        );
+        key(&mut app, KeyCode::F(1));
+        assert!(app.context_help.is_some());
+        key(&mut app, KeyCode::Esc);
+        assert!(app.agents.overlay_open());
+        let tab = app.tab;
+        app.handle(Msg::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!app.agents.overlay_open());
+        assert!(app.agents.editing());
+        assert_eq!(app.tab, tab);
+        assert!(app.context_menu.is_none());
+    }
+
+    #[test]
     fn agents_and_health_repair_footers_follow_every_fixture_state() {
         let (root, mut app) = interactive_app();
         add_footer_fixture_variants(&root, &mut app);
@@ -7577,6 +7728,10 @@ mod context_menu_tests {
         key(&mut app, KeyCode::Esc); // entries
         key(&mut app, KeyCode::Up); // group filters
         key(&mut app, KeyCode::Down); // first entry
+        // Walk every header/card, rather than expanding a header repeatedly.
+        key(&mut app, KeyCode::F(2));
+        key(&mut app, KeyCode::End); // Compact layout
+        key(&mut app, KeyCode::Enter);
 
         let mut linked = false;
         let mut broken = false;
@@ -7607,7 +7762,7 @@ mod context_menu_tests {
             no_repair |= hints
                 .iter()
                 .all(|(key, _)| !matches!(*key, "x" | "r" | "a"));
-            key(&mut app, KeyCode::Right);
+            key(&mut app, KeyCode::Down);
         }
         assert!(linked, "deployed entry should expose multi-uninstall");
         assert!(broken, "broken entry should expose remove broken link");

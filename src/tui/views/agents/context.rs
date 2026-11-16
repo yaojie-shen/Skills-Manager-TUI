@@ -2,7 +2,7 @@ use super::*;
 impl AgentsView {
     pub(super) fn entry_menu(&self, ctx: &Ctx) -> Option<Request> {
         let rows = self.rows(ctx);
-        let row = rows.get(self.entries.selected()?)?;
+        let row = self.selected_row(&rows)?;
         let caps = Caps::of(row.state);
         let path = ctx.snap.agent(&self.scope)?.skills_dir.join(&row.name);
         let target = Target::Entry {
@@ -14,7 +14,15 @@ impl AgentsView {
         Some(Request {
             title: row
                 .record
+                .filter(|_| row.linked || row.state.is_none())
                 .map(crate::tui::components::skill::display_name)
+                .or_else(|| {
+                    ctx.snap
+                        .agent(&self.scope)?
+                        .documents
+                        .get(&row.name)
+                        .map(|doc| doc.name.as_str())
+                })
                 .unwrap_or(&row.name)
                 .to_string(),
             detail: format!(
@@ -60,7 +68,7 @@ impl AgentsView {
             return vec![];
         }
         let rows = self.rows(ctx);
-        let Some(row) = self.entries.selected().and_then(|i| rows.get(i)) else {
+        let Some(row) = self.selected_row(&rows) else {
             return vec![];
         };
         match command {
@@ -86,7 +94,7 @@ impl AgentsView {
     }
     fn uninstall_entry(&self, ctx: &Ctx) -> Vec<Action> {
         let rows = self.rows(ctx);
-        let Some(row) = self.entries.selected().and_then(|i| rows.get(i)) else {
+        let Some(row) = self.selected_row(&rows) else {
             return vec![];
         };
         let Some(record) = row.record.filter(|_| row.linked) else {

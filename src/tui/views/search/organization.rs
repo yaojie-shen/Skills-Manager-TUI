@@ -1,6 +1,6 @@
-//! Pure Library organization model.
+//! Pure organization model shared by skill panels.
 //!
-//! Search hits remain the unique source set. Grouping only projects those hit
+//! Caller-owned items remain the unique source set. Grouping only projects item
 //! indices into display groups, so tag and preset membership may show one skill
 //! more than once without changing result counts or bulk-action semantics.
 //! Serializable preferences retain requested modes; effective fallbacks never
@@ -12,9 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use skills::reconcile::SkillRecord;
 use skills::repository::{Repository, alias_of};
-use skills::search::Hit;
-
-use crate::tui::components::skill::display_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,7 +42,7 @@ impl GroupMode {
         }
     }
 
-    pub(super) fn effective(self, searching: bool, tags_enabled: bool) -> Self {
+    pub(crate) fn effective(self, searching: bool, tags_enabled: bool) -> Self {
         match self {
             Self::Auto if searching => Self::None,
             Self::Auto => Self::Repository,
@@ -87,7 +84,7 @@ impl SortMode {
         }
     }
 
-    pub(super) fn effective(self, searching: bool) -> Self {
+    pub(crate) fn effective(self, searching: bool) -> Self {
         match self {
             Self::Auto if searching => Self::Relevance,
             Self::Auto | Self::Relevance if !searching => Self::NameAsc,
@@ -125,10 +122,20 @@ pub(crate) enum GroupId {
     Untagged,
     Preset(String),
     NoPreset,
+    AgentOwned,
+}
+
+/// Caller-provided sort keys and optional Library membership source.
+/// Items without a record belong to the pinned-last agent-owned group.
+pub(crate) struct Item<'a> {
+    pub record: Option<&'a SkillRecord>,
+    pub score: f32,
+    pub name: &'a str,
+    pub key: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Group {
+pub(crate) struct Group {
     pub id: GroupId,
     pub title: String,
     pub hits: Vec<usize>,
@@ -136,17 +143,17 @@ pub(super) struct Group {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Organized {
-    /// Used when grouping is disabled. Values index the unique `SearchView::hits`.
+pub(crate) struct Organized {
+    /// Used when grouping is disabled. Values index the caller's unique items.
     pub flat: Vec<usize>,
     pub groups: Vec<Group>,
 }
 
 impl Organized {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn build(
-        hits: &[Hit],
-        records: &[SkillRecord],
+    pub(crate) fn build<'a>(
+        items: &[Item<'_>],
+        totals_source: impl IntoIterator<Item = Option<&'a SkillRecord>>,
         repositories: &BTreeMap<String, Repository>,
         grouping: GroupMode,
         sorting: SortMode,
@@ -157,8 +164,11 @@ impl Organized {
         let grouping = grouping.effective(searching, tags_enabled);
         let sorting = sorting.effective(searching);
         if grouping == GroupMode::None {
-            let mut flat: Vec<_> = (0..hits.len()).collect();
-            sort_hits(&mut flat, hits, records, sorting);
+            let mut flat: Vec<_> = (0..items.len()).collect();
+            sort_items(&mut flat, items, sorting);
+            if sorting != SortMode::Relevance {
+                flat.sort_by_key(|&index| items[index].record.is_none());
+            }
             return Self {
                 flat,
                 groups: Vec::new(),
@@ -166,28 +176,27 @@ impl Organized {
         }
 
         let mut totals: BTreeMap<GroupId, usize> = BTreeMap::new();
-        for record in records.iter().filter(|record| record.status.is_browsable()) {
+        for record in totals_source {
             for (id, _) in memberships(record, repositories, grouping) {
                 *totals.entry(id).or_default() += 1;
             }
         }
 
         let mut grouped: BTreeMap<GroupId, (String, Vec<usize>)> = BTreeMap::new();
-        for (hit_index, hit) in hits.iter().enumerate() {
-            let record = &records[hit.index];
-            for (id, title) in memberships(record, repositories, grouping) {
+        for (item_index, item) in items.iter().enumerate() {
+            for (id, title) in memberships(item.record, repositories, grouping) {
                 grouped
                     .entry(id)
                     .or_insert_with(|| (title, Vec::new()))
                     .1
-                    .push(hit_index);
+                    .push(item_index);
             }
         }
 
         let mut groups: Vec<_> = grouped
             .into_iter()
             .map(|(id, (title, mut group_hits))| {
-                sort_hits(&mut group_hits, hits, records, sorting);
+                sort_items(&mut group_hits, items, sorting);
                 Group {
                     total: totals.get(&id).copied().unwrap_or(group_hits.len()),
                     id,
@@ -210,19 +219,24 @@ impl Organized {
                 };
             }
         }
-        groups.sort_by(|a, b| match group_order {
-            GroupOrder::Name => match (&a.id, &b.id) {
-                (GroupId::Local, GroupId::Local) => Ordering::Equal,
-                (GroupId::Local, _) => Ordering::Less,
-                (_, GroupId::Local) => Ordering::Greater,
-                _ => natural_cmp(&a.title, &b.title).then_with(|| a.id.cmp(&b.id)),
+        groups.sort_by(|a, b| match (&a.id, &b.id) {
+            (GroupId::AgentOwned, GroupId::AgentOwned) => Ordering::Equal,
+            (GroupId::AgentOwned, _) => Ordering::Greater,
+            (_, GroupId::AgentOwned) => Ordering::Less,
+            _ => match group_order {
+                GroupOrder::Name => match (&a.id, &b.id) {
+                    (GroupId::Local, GroupId::Local) => Ordering::Equal,
+                    (GroupId::Local, _) => Ordering::Less,
+                    (_, GroupId::Local) => Ordering::Greater,
+                    _ => natural_cmp(&a.title, &b.title).then_with(|| a.id.cmp(&b.id)),
+                },
+                GroupOrder::Count => b
+                    .hits
+                    .len()
+                    .cmp(&a.hits.len())
+                    .then_with(|| natural_cmp(&a.title, &b.title))
+                    .then_with(|| a.id.cmp(&b.id)),
             },
-            GroupOrder::Count => b
-                .hits
-                .len()
-                .cmp(&a.hits.len())
-                .then_with(|| natural_cmp(&a.title, &b.title))
-                .then_with(|| a.id.cmp(&b.id)),
         });
         Self {
             flat: Vec::new(),
@@ -232,10 +246,13 @@ impl Organized {
 }
 
 fn memberships(
-    record: &SkillRecord,
+    record: Option<&SkillRecord>,
     repositories: &BTreeMap<String, Repository>,
     grouping: GroupMode,
 ) -> Vec<(GroupId, String)> {
+    let Some(record) = record else {
+        return vec![(GroupId::AgentOwned, "The agent's own".into())];
+    };
     match grouping {
         GroupMode::Repository => match alias_of(&record.key) {
             Some(alias) => vec![(
@@ -274,21 +291,19 @@ fn memberships(
     }
 }
 
-fn sort_hits(indices: &mut [usize], hits: &[Hit], records: &[SkillRecord], sorting: SortMode) {
+fn sort_items(indices: &mut [usize], items: &[Item<'_>], sorting: SortMode) {
     indices.sort_by(|&a, &b| {
-        let ah = &hits[a];
-        let bh = &hits[b];
-        let ar = &records[ah.index];
-        let br = &records[bh.index];
+        let a = &items[a];
+        let b = &items[b];
         let order = match sorting {
-            SortMode::NameAsc => natural_cmp(display_name(ar), display_name(br)),
-            SortMode::NameDesc => natural_cmp(display_name(br), display_name(ar)),
-            SortMode::PathAsc => natural_cmp(&ar.key, &br.key),
-            SortMode::PathDesc => natural_cmp(&br.key, &ar.key),
-            SortMode::Relevance => bh.score.total_cmp(&ah.score),
+            SortMode::NameAsc => natural_cmp(a.name, b.name),
+            SortMode::NameDesc => natural_cmp(b.name, a.name),
+            SortMode::PathAsc => natural_cmp(a.key, b.key),
+            SortMode::PathDesc => natural_cmp(b.key, a.key),
+            SortMode::Relevance => b.score.total_cmp(&a.score),
             SortMode::Auto => Ordering::Equal,
         };
-        order.then_with(|| ar.key.cmp(&br.key))
+        order.then_with(|| a.key.cmp(b.key))
     });
 }
 

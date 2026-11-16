@@ -214,6 +214,7 @@ impl SearchPanel {
                     style.input_active || style.results_active,
                 );
                 let inner = if area.height >= 3 {
+                    results_header = Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1);
                     footer = Rect::new(
                         area.x + 1,
                         area.bottom() - 1,

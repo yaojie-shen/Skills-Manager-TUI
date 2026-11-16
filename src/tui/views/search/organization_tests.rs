@@ -51,6 +51,20 @@ fn hit(index: usize, key: &str, score: f32) -> Hit {
     }
 }
 
+fn items<'a>(hits: &[Hit], records: &'a [SkillRecord]) -> Vec<super::organization::Item<'a>> {
+    hits.iter()
+        .map(|hit| {
+            let record = &records[hit.index];
+            super::organization::Item {
+                record: Some(record),
+                score: hit.score,
+                name: crate::tui::components::skill::display_name(record),
+                key: &record.key,
+            }
+        })
+        .collect()
+}
+
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
@@ -214,8 +228,11 @@ fn natural_name_and_path_sorts_are_case_insensitive_stable_and_overflow_safe() {
         .collect();
     let build = |sorting| {
         Organized::build(
-            &hits,
-            &records,
+            &items(&hits, &records),
+            records
+                .iter()
+                .filter(|record| record.status.is_browsable())
+                .map(Some),
             &BTreeMap::new(),
             GroupMode::None,
             sorting,
@@ -285,8 +302,11 @@ fn tag_and_preset_projection_duplicates_rows_but_keeps_unique_hit_counts() {
         hit(2, "gamma", 1.0),
     ];
     let tags = Organized::build(
-        &hits,
-        &records,
+        &items(&hits, &records),
+        records
+            .iter()
+            .filter(|record| record.status.is_browsable())
+            .map(Some),
         &BTreeMap::new(),
         GroupMode::Tag,
         SortMode::NameAsc,
@@ -311,8 +331,11 @@ fn tag_and_preset_projection_duplicates_rows_but_keeps_unique_hit_counts() {
     assert_eq!(alpha_appearances, 2);
 
     let presets = Organized::build(
-        &hits,
-        &records,
+        &items(&hits, &records),
+        records
+            .iter()
+            .filter(|record| record.status.is_browsable())
+            .map(Some),
         &BTreeMap::new(),
         GroupMode::Preset,
         SortMode::NameAsc,
@@ -354,8 +377,11 @@ fn auto_modes_distinguish_text_search_from_filter_only_search() {
     ];
     let hits = vec![hit(0, "first", 1.0), hit(1, "second", 10.0)];
     let browsing = Organized::build(
-        &hits,
-        &records,
+        &items(&hits, &records),
+        records
+            .iter()
+            .filter(|record| record.status.is_browsable())
+            .map(Some),
         &BTreeMap::new(),
         GroupMode::None,
         SortMode::Auto,
@@ -364,8 +390,11 @@ fn auto_modes_distinguish_text_search_from_filter_only_search() {
         true,
     );
     let text_search = Organized::build(
-        &hits,
-        &records,
+        &items(&hits, &records),
+        records
+            .iter()
+            .filter(|record| record.status.is_browsable())
+            .map(Some),
         &BTreeMap::new(),
         GroupMode::None,
         SortMode::Auto,
@@ -416,8 +445,11 @@ fn repositories_with_the_same_display_name_stay_distinct() {
         ),
     ]);
     let organized = Organized::build(
-        &hits,
-        &records,
+        &items(&hits, &records),
+        records
+            .iter()
+            .filter(|record| record.status.is_browsable())
+            .map(Some),
         &repositories,
         GroupMode::Repository,
         SortMode::NameAsc,
@@ -468,8 +500,11 @@ fn repository_name_order_pins_local_and_disambiguates_a_remote_named_local() {
         ),
     ]);
     let organized = Organized::build(
-        &hits,
-        &records,
+        &items(&hits, &records),
+        records
+            .iter()
+            .filter(|record| record.status.is_browsable())
+            .map(Some),
         &repositories,
         GroupMode::Repository,
         SortMode::NameAsc,
@@ -508,8 +543,11 @@ fn sentinel_buckets_are_distinguishable_from_real_group_names() {
     ];
     for grouping in [GroupMode::Tag, GroupMode::Preset] {
         let organized = Organized::build(
-            &hits,
-            &records,
+            &items(&hits, &records),
+            records
+                .iter()
+                .filter(|record| record.status.is_browsable())
+                .map(Some),
             &BTreeMap::new(),
             grouping,
             SortMode::NameAsc,
@@ -535,8 +573,11 @@ fn fully_collapsed_headers_keep_full_width_hit_targets_without_skill_selection()
     ];
     let hits = vec![hit(0, "alpha", 1.0), hit(1, "beta", 1.0)];
     let organized = Organized::build(
-        &hits,
-        &records,
+        &items(&hits, &records),
+        records
+            .iter()
+            .filter(|record| record.status.is_browsable())
+            .map(Some),
         &BTreeMap::new(),
         GroupMode::Tag,
         SortMode::NameAsc,
@@ -1949,5 +1990,99 @@ fn library_page_navigation_resets_scrolled_split_preview_for_new_skill() {
             "{layout:?} {grouping:?} preview must restart at metadata for {selected}: \
              {first_preview_row:?}"
         );
+    }
+}
+
+#[test]
+fn caller_items_without_records_sort_and_group_as_agent_owned() {
+    use super::organization::Item;
+    let items = [
+        Item {
+            record: None,
+            score: 1.0,
+            name: "Tool 10",
+            key: "a",
+        },
+        Item {
+            record: None,
+            score: 2.0,
+            name: "Tool 2",
+            key: "b",
+        },
+    ];
+    for (sort, expected) in [
+        (SortMode::NameAsc, vec![1, 0]),
+        (SortMode::PathAsc, vec![0, 1]),
+        (SortMode::Relevance, vec![1, 0]),
+    ] {
+        let organized = Organized::build(
+            &items,
+            [None, None],
+            &BTreeMap::new(),
+            GroupMode::None,
+            sort,
+            GroupOrder::Name,
+            true,
+            true,
+        );
+        assert_eq!(organized.flat, expected);
+    }
+    for grouping in [GroupMode::Repository, GroupMode::Tag, GroupMode::Preset] {
+        let organized = Organized::build(
+            &items,
+            [None, None],
+            &BTreeMap::new(),
+            grouping,
+            SortMode::Auto,
+            GroupOrder::Name,
+            false,
+            true,
+        );
+        assert_eq!(organized.groups.len(), 1);
+        assert_eq!(organized.groups[0].id, GroupId::AgentOwned);
+        assert_eq!(organized.groups[0].hits, vec![1, 0]);
+        assert_eq!(organized.groups[0].total, 2);
+        assert!(organized.flat.is_empty());
+    }
+}
+
+#[test]
+fn caller_controls_totals_and_sort_keys_independently_of_membership_records() {
+    use super::organization::Item;
+    let a = record("a", "A", &["Shared"], &[]);
+    let b = record("b", "B", &["Shared"], &[]);
+    let items = [
+        Item {
+            record: Some(&a),
+            score: 1.0,
+            name: "Z",
+            key: "y",
+        },
+        Item {
+            record: Some(&b),
+            score: 2.0,
+            name: "Y",
+            key: "z",
+        },
+    ];
+    for (sort, expected) in [
+        (SortMode::NameAsc, vec![1, 0]),
+        (SortMode::PathAsc, vec![0, 1]),
+        (SortMode::Relevance, vec![1, 0]),
+    ] {
+        let organized = Organized::build(
+            &items,
+            [Some(&a), None],
+            &BTreeMap::new(),
+            GroupMode::Tag,
+            sort,
+            GroupOrder::Name,
+            true,
+            true,
+        );
+        assert_eq!(organized.groups.len(), 1);
+        assert_eq!(organized.groups[0].hits, expected);
+        assert_eq!(organized.groups[0].total, 1);
+        assert_eq!(organized.groups[0].id, GroupId::Tag("Shared".into()));
     }
 }

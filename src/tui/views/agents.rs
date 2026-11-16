@@ -2,7 +2,8 @@
 //!
 //! Coverage is calculated from current entries in that scope. Ordinary deployment
 //! changes managed links; agent-owned directories require an explicit adopt,
-//! relink or conflict-resolution action with its own validation.
+//! relink or conflict-resolution action with its own validation. The skills panel
+//! groups and sorts by its own preferences, with agent-owned groups pinned last.
 
 use super::matrix::Matrix;
 use super::preview::Overlay;
@@ -12,13 +13,12 @@ use crate::tui::components::search_panel::{PanelLayout, PanelStyle, SearchEvent,
 use crate::tui::components::skill::{SkillPresentation, SkillRenderState};
 use crate::tui::components::{
     group,
-    layout::{cols_for, skill_frame, skill_list_separator},
+    layout::{clipped_skill_frame, clipped_skill_list_separator, cols_for},
 };
 use crate::tui::modal::Modal;
 use crate::tui::settings::LayoutScope;
-use crate::tui::widgets::{CardGrid, blit_clipped, fit, render_vertical_scrollbar, width};
+use crate::tui::widgets::{blit_clipped, fit, render_vertical_scrollbar, width};
 use anyhow::Context;
-#[cfg(test)]
 use crossterm::event::KeyModifiers;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
@@ -34,6 +34,14 @@ use skills::reconcile::{AgentDirMode, EntryState};
 
 mod context;
 mod groups;
+mod view_options;
+#[cfg(test)]
+mod view_tests;
+use super::search::{
+    grouped_grid::{Entry as GroupedEntry, GroupedGrid, draw_group_header},
+    organization::{GroupId, GroupMode, GroupOrder, Organized, SortMode},
+    view_menu::{self, Choice as ViewChoice, Event as ViewMenuEvent, ViewControl, ViewMenu},
+};
 use crate::tui::components::context_menu::{Command, Item, Request, Target};
 
 /// Keyboard focus follows the page bands. `[` and `]` switch agents
@@ -113,8 +121,8 @@ pub struct AgentsView {
     preset_offset: usize,
     filter_cursor: usize,
     quick: groups::QuickGroups,
-    entries: CardGrid,
-    /// One per entry row, in the grid's order.
+    entries: GroupedGrid,
+    /// One per unique scope row, independent of the display projection.
     caps: Vec<Caps>,
     row_ids: Vec<RowId>,
     /// Actual density after adapting the shared preference to available height.
@@ -134,6 +142,11 @@ pub struct AgentsView {
     preview: Overlay,
     /// The whole preset × agent picture, over the page.
     matrix: Matrix,
+    organization: view_options::OrganizationSettings,
+    organized: Organized,
+    collapsed: std::collections::BTreeSet<GroupId>,
+    view_menu: ViewMenu,
+    view_buttons: Vec<(Rect, ViewControl)>,
 }
 
 #[derive(Default)]
@@ -325,6 +338,10 @@ impl AgentsView {
         Ok(())
     }
 
+    pub(crate) fn view_menu_open(&self) -> bool {
+        self.view_menu.is_open()
+    }
+
     pub fn group_popup_open(&self) -> bool {
         self.quick.popup.is_some()
     }
@@ -370,7 +387,7 @@ impl AgentsView {
             return;
         }
         self.destination = next;
-        self.entries = CardGrid::default();
+        self.entries = GroupedGrid::default();
         self.preset_offset = 0;
         self.filter_editing = false;
         self.search_panel.input.clear();
@@ -491,7 +508,7 @@ impl AgentsView {
     }
 
     fn row_id(&self, row: &Row<'_>) -> RowId {
-        if row.linked {
+        if (row.linked || row.state.is_none()) && row.record.is_some() {
             RowId::Library(row.key.clone())
         } else {
             RowId::AgentOwned {
@@ -501,45 +518,39 @@ impl AgentsView {
         }
     }
 
-    fn rebuild_entries(&mut self, rows: &[Row<'_>]) {
-        let selected = self
-            .entries
-            .selected()
-            .and_then(|index| self.row_ids.get(index));
-        let ids: Vec<_> = rows.iter().map(|row| self.row_id(row)).collect();
-        let index = selected.and_then(|id| ids.iter().position(|candidate| candidate == id));
-        self.caps = rows.iter().map(|row| Caps::of(row.state)).collect();
-        if let Some(index) = index {
-            self.entries.select(Some(index));
-        } else {
-            self.entries.clamp(rows.len());
-        }
-        self.row_ids = ids;
-    }
-
     fn rebuild_current(&mut self, ctx: &Ctx) {
         let rows = self.rows(ctx);
-        self.rebuild_entries(&rows);
+        self.rebuild_entries(&rows, ctx);
     }
 
     fn scope_rows<'a>(&self, ctx: &'a Ctx, filtered: bool) -> Vec<Row<'a>> {
         let Some(report) = ctx.snap.agent(&self.scope) else {
             return Vec::new();
         };
-        let deployed = |record: &skills::reconcile::SkillRecord| {
-            matches!(
+        // Preserve the first matching record in snapshot order, separately for
+        // deployed entries, without scanning the Library once per scope row.
+        let mut records = std::collections::HashMap::new();
+        let mut deployed = std::collections::HashMap::new();
+        for record in &ctx.snap.skills {
+            let Some(name) = record.deployment_name() else {
+                continue;
+            };
+            records.entry(name).or_insert(record);
+            if matches!(
                 record.deploy.get(&self.scope),
                 Some(skills::reconcile::DeployState::Deployed)
-            )
-        };
+            ) {
+                deployed.entry(name).or_insert(record);
+            }
+        }
         let mut rows = report
             .entries
             .iter()
             .map(|(name, state)| {
                 let linked = matches!(state, EntryState::Deployed);
-                let record = ctx.snap.skills.iter().find(|r| {
-                    r.deployment_name() == Some(name.as_str()) && (!linked || deployed(r))
-                });
+                let record = if linked { &deployed } else { &records }
+                    .get(name.as_str())
+                    .copied();
                 Row {
                     key: if linked {
                         record.map_or_else(|| name.clone(), |r| r.key.clone())
@@ -603,7 +614,7 @@ impl AgentsView {
 
     fn preview_entry(&mut self, ctx: &Ctx) {
         let rows = self.rows(ctx);
-        let Some(row) = self.entries.selected().and_then(|i| rows.get(i)) else {
+        let Some(row) = self.selected_row(&rows) else {
             return;
         };
         let Some(agent) = ctx.snap.agent(&self.scope) else {
@@ -631,7 +642,7 @@ impl AgentsView {
 
     fn selected_caps(&self) -> Caps {
         self.entries
-            .selected()
+            .selected_hit()
             .and_then(|i| self.caps.get(i))
             .copied()
             .unwrap_or_default()
@@ -643,8 +654,8 @@ impl AgentsView {
     /// plan first. The planner is handed the one name, so the plan is exactly
     /// the row in hand and nothing beside it.
     fn repair(&self, ctx: &Ctx, rows: &[Row], clean: bool) -> Vec<Action> {
-        let Some(row) = self.entries.selected().and_then(|i| rows.get(i)) else {
-            return vec![Action::Error("nothing selected".into())];
+        let Some(row) = self.selected_row(rows) else {
+            return vec![];
         };
         let caps = Caps::of(row.state);
         if clean && !caps.clean {
@@ -687,7 +698,7 @@ impl AgentsView {
         let cur = keys.iter().position(|x| *x == self.scope).unwrap_or(0) as i32;
         let next = (cur + delta).rem_euclid(keys.len() as i32);
         self.scope = keys[next as usize].clone();
-        self.entries = CardGrid::default();
+        self.entries = GroupedGrid::default();
     }
 }
 
@@ -740,7 +751,7 @@ impl AgentsView {
         };
         self.rebuild_current(ctx);
         self.search_panel.completion.close();
-        if self.filter_editing {
+        if self.filter_editing && !self.view_menu.is_open() {
             self.update_search_completion(ctx);
         }
     }
@@ -795,6 +806,7 @@ impl AgentsView {
     }
 
     fn handle_key_current(&mut self, k: KeyEvent, ctx: &Ctx) -> Vec<Action> {
+        self.rebuild_current(ctx);
         let k = if !self.filter_editing && k.code == KeyCode::Char('q') && k.modifiers.is_empty() {
             KeyEvent::new(KeyCode::Esc, k.modifiers)
         } else {
@@ -936,8 +948,30 @@ impl AgentsView {
             },
             Focus::Scopes | Focus::Groups | Focus::Filters => vec![],
             Focus::Entries => {
-                let rows = self.rows(ctx);
-                let n = rows.len();
+                if k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Left | KeyCode::Right)
+                {
+                    self.set_all_groups_collapsed(k.code == KeyCode::Left, ctx);
+                    return vec![];
+                }
+                if matches!(
+                    self.entries.selected_entry(),
+                    Some(GroupedEntry::Header { .. })
+                ) {
+                    let collapsed = match k.code {
+                        KeyCode::Enter | KeyCode::Char(' ') => {
+                            Some(!self.selected_group_collapsed())
+                        }
+                        KeyCode::Left | KeyCode::Char('h') => Some(true),
+                        KeyCode::Right | KeyCode::Char('l') => Some(false),
+                        _ => None,
+                    };
+                    if let Some(collapsed) = collapsed {
+                        self.set_selected_group_collapsed(collapsed, ctx);
+                        return vec![];
+                    }
+                }
+
                 match k.code {
                     KeyCode::Char('m') if self.selected_caps().linked => {
                         return self.select_skills(ctx, None);
@@ -946,33 +980,39 @@ impl AgentsView {
                     // walk along one, and only mean anything once there is more
                     // than one column to walk.
                     KeyCode::Down | KeyCode::Char('j') => {
-                        self.entries.move_rows(1, n);
+                        self.entries.move_vertical(1);
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        if self.entries.selected().unwrap_or(0) < self.entries.cols() {
+                        let selected = self.entries.selected();
+                        if selected.is_some() {
+                            self.entries.move_vertical(-1);
+                        }
+                        // At the first display row, Up clamps in place in every
+                        // column. Grouped cards instead move onto their header.
+                        if self.entries.selected() == selected {
                             if self.has_visible_groups() {
                                 self.focus_skill_filters();
                             } else {
                                 self.focus_skill_search();
                             }
-                        } else {
-                            self.entries.move_rows(-1, n);
                         }
                     }
-                    KeyCode::Right => self.entries.move_by(1, n),
-                    KeyCode::Char('l') => self.entries.move_by(1, n),
+                    KeyCode::Right => self.entries.move_linear(1),
+                    KeyCode::Char('l') => self.entries.move_linear(1),
                     KeyCode::Char('r') if self.selected_caps().relink => {
                         return self.entry_command(Command::Relink, ctx);
                     }
-                    KeyCode::Left | KeyCode::Char('h') => self.entries.move_by(-1, n),
+                    KeyCode::Left | KeyCode::Char('h') => self.entries.move_linear(-1),
                     KeyCode::Char('x') if self.selected_caps().clean => {
                         return self.entry_command(Command::Remove, ctx);
                     }
+                    KeyCode::PageDown => self.entries.move_vertical(self.entries.page()),
+                    KeyCode::PageUp => self.entries.move_vertical(-self.entries.page()),
                     KeyCode::Home | KeyCode::Char('g') => {
-                        self.entries.first(n);
+                        self.entries.first();
                     }
                     KeyCode::End | KeyCode::Char('G') => {
-                        self.entries.last(n);
+                        self.entries.last();
                     }
                     KeyCode::Enter => return self.entry_command(Command::Open, ctx),
                     // Only an entry the root knows nothing about can be taken
@@ -1008,6 +1048,22 @@ impl AgentsView {
                 return vec![];
             }
         }
+        if m.kind == MouseEventKind::Down(MouseButton::Left)
+            && let Some((_, control)) = self
+                .view_buttons
+                .iter()
+                .find(|(rect, _)| rect.contains((m.column, m.row).into()))
+        {
+            let control = *control;
+            if self.control_enabled(control) {
+                match control {
+                    ViewControl::View => self.open_view_menu(ctx),
+                    ViewControl::CollapseAll => self.set_all_groups_collapsed(true, ctx),
+                    ViewControl::ExpandAll => self.set_all_groups_collapsed(false, ctx),
+                }
+            }
+            return vec![];
+        }
         if matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
             && self.search_panel.click_input(m.column, m.row)
         {
@@ -1025,7 +1081,7 @@ impl AgentsView {
                 self.set_focus(Focus::Entries);
                 self.filter_editing = false;
                 // A wheel notch is a row of cards, however many are on it.
-                self.entries.move_rows(d.signum(), self.rows(ctx).len());
+                self.entries.move_vertical(d.signum());
             }
             return vec![];
         }
@@ -1036,13 +1092,13 @@ impl AgentsView {
             MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
         ) && self.entries_track.contains(at)
         {
-            let n = self.entries.grid_rows();
+            let n = self.entries.total_height();
             if n > 0 {
                 let span = self.entries_track.height.max(1) as usize;
                 let r = (m.row.saturating_sub(self.entries_track.y)) as usize * n / span;
                 self.set_focus(Focus::Entries);
                 self.filter_editing = false;
-                self.entries.select_row(r.min(n - 1));
+                self.entries.scroll_to(r.min(n - 1));
             }
             return vec![];
         }
@@ -1061,29 +1117,36 @@ impl AgentsView {
                 self.set_focus(Focus::Entries);
                 self.filter_editing = false;
                 if self.entry_layout == UiLayout::List
-                    && self
-                        .entries
-                        .hit(m.column, m.row)
-                        .and_then(|index| self.entries.cell(index))
-                        .is_some_and(|cell| m.row >= cell.y + 4)
+                    && self.entries.hit(m.column, m.row).is_some_and(|index| {
+                        self.entries.cell(index).is_some_and(|cell| {
+                            m.row.saturating_sub(cell.y) + self.entries.top_clip(index) >= 4
+                        })
+                    })
                 {
                     return vec![];
                 }
                 if let Some((index, double)) = self.entries.click(m.column, m.row) {
+                    if matches!(
+                        self.entries.selected_entry(),
+                        Some(GroupedEntry::Header { .. })
+                    ) {
+                        self.set_selected_group_collapsed(!self.selected_group_collapsed(), ctx);
+                        return vec![];
+                    }
                     if self.entries.cell(index).is_some_and(|cell| {
-                        let marker_y = cell.y + u16::from(self.entry_layout == UiLayout::Grid);
+                        let marker_row = u16::from(self.entry_layout == UiLayout::Grid);
                         let marker_x = cell.x
                             + if self.entry_layout == UiLayout::List {
                                 1
                             } else {
                                 2
                             };
-                        m.row == marker_y
+                        m.row.saturating_sub(cell.y) + self.entries.top_clip(index) == marker_row
                             && (marker_x..marker_x + ctx.settings.layout.marker_width as u16)
                                 .contains(&m.column)
                     }) {
                         let rows = self.rows(ctx);
-                        if let Some(row) = rows.get(index).filter(|row| row.linked)
+                        if let Some(row) = self.selected_row(&rows).filter(|row| row.linked)
                             && let Some(skill) = row.record
                         {
                             return self.select_skills(ctx, Some(skill.key.clone()));
@@ -1440,15 +1503,8 @@ impl AgentsView {
         let left = rows[2];
         self.left = left;
         let rows_data = self.rows(ctx);
+        self.rebuild_entries(&rows_data, ctx);
         let report = ctx.snap.agent(&self.scope);
-        self.caps = rows_data
-            .iter()
-            .map(|row| {
-                let mut caps = Caps::of(row.state);
-                caps.adopt &= report.is_some_and(|r| r.documents.contains_key(&row.name));
-                caps
-            })
-            .collect();
         let valid = |row: &&Row<'_>| report.is_some_and(|r| r.documents.contains_key(&row.name));
         let mut counts = match (
             rows_data.iter().filter(valid).filter(|r| r.linked).count(),
@@ -1471,7 +1527,8 @@ impl AgentsView {
         }
         let title = Line::from(vec![
             Span::raw(" skills · "),
-            Span::styled(format!("{counts} "), th.skill_count()),
+            Span::styled(counts, th.skill_count()),
+            Span::styled(format!("{} ", self.group_subtitle(ctx)), th.dim()),
         ]);
         let areas = self.search_panel.draw(
             f,
@@ -1479,12 +1536,27 @@ impl AgentsView {
             PanelStyle {
                 layout: PanelLayout::Unified,
                 input_title: Line::default(),
-                results_title: title,
+                results_title: title.clone(),
                 hint: ("filter skills…", "   tag:x  preset:y  repo:owner/repo"),
                 input_active: self.filter_editing,
                 results_active: matches!(self.focus(), Focus::Entries),
                 header_height: u16::from(self.has_visible_groups()),
             },
+            th,
+        );
+        let border =
+            Style::default().fg(if self.filter_editing || self.focus() == Focus::Entries {
+                th.border_focus
+            } else {
+                th.border
+            });
+        self.view_buttons = view_menu::draw_view_controls(
+            f,
+            areas.results_header,
+            title,
+            border,
+            !self.organized.groups.is_empty(),
+            |control| self.control_enabled(control),
             th,
         );
         self.content_filter_rect = areas.input;
@@ -1529,40 +1601,66 @@ impl AgentsView {
             width: usable,
             ..inner
         };
-        self.entries.layout(
-            content,
-            cols,
-            cell_h,
-            if cols > 1 { 1 } else { 0 },
-            rows_data.len(),
-        );
+        self.entries
+            .layout(content, cols, cell_h, if cols > 1 { 1 } else { 0 });
 
         let selected = self.entries.selected();
-        let visible = if cards {
-            self.entries.visible_with_partial()
-        } else {
-            self.entries.visible()
-        };
+        let visible: Vec<_> = self.entries.visible_entries().collect();
         for i in visible {
             let Some(cell) = self.entries.cell(i) else {
                 continue;
             };
-            let row = &rows_data[i];
+            let cell = cell.intersection(content);
+            if cell.is_empty() {
+                continue;
+            }
+            let top_clip = self.entries.top_clip(i);
+            let hit = match &self.entries.entries[i] {
+                GroupedEntry::Header { group } => {
+                    let model = &self.organized.groups[*group];
+                    let selection = (selected == Some(i)).then(|| {
+                        if self.focus() == Focus::Entries {
+                            th.selected()
+                        } else {
+                            th.selected_unfocused()
+                        }
+                    });
+                    draw_group_header(
+                        f,
+                        cell,
+                        model,
+                        self.collapsed.contains(&model.id),
+                        selection,
+                        th,
+                    );
+                    continue;
+                }
+                GroupedEntry::Skill { hit, .. } => *hit,
+            };
+            let row = &rows_data[hit];
             let on = selected == Some(i);
             let linked = (row.linked || row.state.is_none())
                 .then_some(row.record)
                 .flatten();
-            let doc = ctx
-                .snap
-                .agent(&self.scope)
-                .and_then(|agent| self.scope_counts.get(&agent.skills_dir))
-                .and_then(|inventory| inventory.descriptions.get(&row.name));
+            let doc = ctx.snap.agent(&self.scope).and_then(|agent| {
+                agent
+                    .documents
+                    .get(&row.name)
+                    .map(|doc| (doc.name.as_str(), doc.description.as_str()))
+                    .or_else(|| {
+                        self.scope_counts
+                            .get(&agent.skills_dir)?
+                            .descriptions
+                            .get(&row.name)
+                            .map(|(name, description)| (name.as_str(), description.as_str()))
+                    })
+            });
             let mut presentation = linked
                 .map(|record| SkillPresentation::managed(record, ctx))
                 .unwrap_or_else(|| {
                     SkillPresentation::entry(
-                        doc.map(|(name, _)| name.as_str()).unwrap_or(&row.name),
-                        doc.map(|(_, description)| description.as_str()),
+                        doc.map(|(name, _)| name).unwrap_or(&row.name),
+                        doc.map(|(_, description)| description),
                         row.state,
                     )
                 });
@@ -1571,9 +1669,11 @@ impl AgentsView {
             }
             let render_state = SkillRenderState::default();
             if cards {
-                let ci = skill_frame(f, cell, on, self.focus() == Focus::Entries, ctx);
+                let ci =
+                    clipped_skill_frame(f, cell, top_clip, on, self.focus() == Focus::Entries, ctx);
                 f.render_widget(
-                    Paragraph::new(presentation.card(ctx, ci.width as usize, &render_state)),
+                    Paragraph::new(presentation.card(ctx, ci.width as usize, &render_state))
+                        .scroll((top_clip.saturating_sub(1), 0)),
                     ci,
                 );
             } else {
@@ -1593,36 +1693,50 @@ impl AgentsView {
                 };
                 let content = if self.entry_layout == UiLayout::List {
                     Rect {
-                        height: cell.height.min(4),
+                        height: cell.height.min(4u16.saturating_sub(top_clip)),
                         ..cell
                     }
                 } else {
                     cell
                 };
-                f.render_widget(Paragraph::new(lines).style(style), content);
+                f.render_widget(
+                    Paragraph::new(lines).style(style).scroll((top_clip, 0)),
+                    content,
+                );
                 if self.entry_layout == UiLayout::List {
-                    skill_list_separator(f, cell, th);
+                    clipped_skill_list_separator(f, cell, top_clip, th);
                 }
             }
         }
 
-        if cards {
+        if cards && self.organized.groups.is_empty() {
+            let mut visible = self.entries.visible_entries().filter(|&i| {
+                self.entries.top_clip(i) == 0
+                    && self
+                        .entries
+                        .cell(i)
+                        .is_some_and(|cell| cell.height == cell_h)
+            });
+            let start = visible.next().unwrap_or(0);
+            let end = visible
+                .last()
+                .map_or(start + usize::from(!rows_data.is_empty()), |i| i + 1);
             self.search_panel
-                .draw_position(f, self.entries.visible(), rows_data.len(), th);
+                .draw_position(f, start..end, rows_data.len(), th);
         }
 
-        // The thumb measures grid rows, which is what a click on the track lands on.
-        let vis = self.entries.visible_rows();
+        // The thumb and pointer share terminal-row offsets with the grouped grid.
+        let vis = self.entries.visible_height();
         self.entries_track = Rect::default();
-        if self.entries.grid_rows() > vis && inner.height > 0 {
+        if self.entries.total_height() > vis && !inner.is_empty() {
             let track = Rect::new(inner.right().saturating_sub(1), inner.y, 1, inner.height);
             self.entries_track = track;
             render_vertical_scrollbar(
                 f,
                 track,
-                self.entries.grid_rows(),
+                self.entries.total_height(),
                 vis,
-                selected.unwrap_or(0) / self.entries.cols(),
+                self.entries.offset(),
                 th.dim(),
             );
         }
@@ -1635,6 +1749,32 @@ impl AgentsView {
     }
 
     fn hints_current(&self) -> Hints {
+        if self.view_menu.is_open() {
+            return &[
+                ("←→/Tab", "category"),
+                ("↑↓/j/k", "apply"),
+                ("Enter", "close"),
+                ("Esc/F2", "close"),
+            ];
+        }
+        if !self.overlay_open()
+            && !self.filter_editing
+            && self.focus() == Focus::Entries
+            && matches!(
+                self.entries.selected_entry(),
+                Some(GroupedEntry::Header { .. })
+            )
+        {
+            return &[
+                ("Enter/Space", "collapse / expand"),
+                ("←/→", "collapse / expand"),
+                ("↑↓", "navigate"),
+                ("Ctrl+←/→", "fold / unfold all"),
+                ("F2", "view"),
+                ("v", "layout"),
+                ("Esc/q", "back"),
+            ];
+        }
         if self.quick.popup.is_some() {
             return &[
                 ("↑↓←→", "group"),
@@ -1651,6 +1791,7 @@ impl AgentsView {
         if self.focus() == Focus::Filters {
             return &[
                 ("←→", "filter badge"),
+                ("F2", "view"),
                 ("Enter/Space", "toggle filter"),
                 ("↑", "search"),
                 ("↓", "skills"),
@@ -1660,6 +1801,7 @@ impl AgentsView {
         if self.focus() == Focus::Groups {
             return &[
                 ("↑↓←→", "group"),
+                ("F2", "view"),
                 ("Enter", "install/uninstall / expand"),
                 ("Esc/q", "back"),
             ];
@@ -1674,6 +1816,7 @@ impl AgentsView {
         if !self.destinations.is_empty() && self.filter_editing {
             return &[
                 ("↑", "groups / scope"),
+                ("F2", "view"),
                 ("Enter/↓", "filters/results"),
                 ("Esc", "clear/results"),
             ];
@@ -1684,6 +1827,8 @@ impl AgentsView {
                 ("i", "install"),
                 ("↑", "scope"),
                 ("v", "layout"),
+                ("F2", "view"),
+                ("Ctrl+←/→", "fold / unfold all"),
                 ("[ ]", "agent"),
                 ("Esc/q", "back"),
             ];
@@ -1698,6 +1843,8 @@ impl AgentsView {
                     ("m", "multi-uninstall"),
                     ("Enter", "preview"),
                     ("v", "layout"),
+                    ("F2", "view"),
+                    ("Ctrl+←/→", "fold / unfold all"),
                     ("[ ]", "agent"),
                     ("Esc/q", "back"),
                 ],
@@ -1708,6 +1855,8 @@ impl AgentsView {
                     ("x", "remove broken link"),
                     ("Enter", "preview"),
                     ("v", "layout"),
+                    ("F2", "view"),
+                    ("Ctrl+←/→", "fold / unfold all"),
                     ("[ ]", "agent"),
                     ("Esc/q", "back"),
                 ],
@@ -1718,6 +1867,8 @@ impl AgentsView {
                     ("r", "relink"),
                     ("Enter", "preview"),
                     ("v", "layout"),
+                    ("F2", "view"),
+                    ("Ctrl+←/→", "fold / unfold all"),
                     ("[ ]", "agent"),
                     ("Esc/q", "back"),
                 ],
@@ -1728,6 +1879,8 @@ impl AgentsView {
                     ("a", "actions"),
                     ("Enter", "preview"),
                     ("v", "layout"),
+                    ("F2", "view"),
+                    ("Ctrl+←/→", "fold / unfold all"),
                     ("[ ]", "agent"),
                     ("Esc/q", "back"),
                 ],
@@ -1737,6 +1890,8 @@ impl AgentsView {
                     ("i", "install"),
                     ("Enter", "preview"),
                     ("v", "layout"),
+                    ("F2", "view"),
+                    ("Ctrl+←/→", "fold / unfold all"),
                     ("[ ]", "agent"),
                     ("Esc/q", "back"),
                 ],
@@ -1746,6 +1901,7 @@ impl AgentsView {
             Focus::Groups | Focus::Filters => &[],
             Focus::Scopes => &[
                 ("←→", "scope"),
+                ("F2", "view"),
                 ("↑", "agents"),
                 ("↓/Enter", "groups / skills"),
                 ("[ ]", "agent"),
@@ -1761,6 +1917,8 @@ impl AgentsView {
                     ("x", "clean"),
                     ("[ ]", "agent"),
                     ("v", "layout"),
+                    ("F2", "view"),
+                    ("Ctrl+←/→", "fold / unfold all"),
                 ],
                 Caps { relink: true, .. } => &[
                     ("j/k", "move"),
@@ -1769,6 +1927,8 @@ impl AgentsView {
                     ("r", "relink"),
                     ("[ ]", "agent"),
                     ("v", "layout"),
+                    ("F2", "view"),
+                    ("Ctrl+←/→", "fold / unfold all"),
                 ],
                 Caps { linked: true, .. } => &[
                     ("j/k", "move"),
@@ -1777,6 +1937,8 @@ impl AgentsView {
                     ("m", "multi-select"),
                     ("[ ]", "agent"),
                     ("v", "layout"),
+                    ("F2", "view"),
+                    ("Ctrl+←/→", "fold / unfold all"),
                 ],
                 Caps { adopt: true, .. } => &[
                     ("a", "actions"),
@@ -1785,17 +1947,22 @@ impl AgentsView {
                     ("Enter", "preview"),
                     ("[ ]", "agent"),
                     ("v", "layout"),
+                    ("F2", "view"),
+                    ("Ctrl+←/→", "fold / unfold all"),
                 ],
                 _ => &[
                     ("↑↓←→", "skill"),
                     ("↑", "first row: filters/search"),
                     ("Enter", "preview"),
                     ("v", "layout"),
+                    ("F2", "view"),
+                    ("Ctrl+←/→", "fold / unfold all"),
                     ("Esc/q", "back"),
                 ],
             },
             Focus::Agents => &[
                 ("←→", "pick agent"),
+                ("F2", "view"),
                 ("↓/Enter", "scopes"),
                 ("[ ]", "agent"),
                 ("Esc/q", "back"),
@@ -1946,8 +2113,21 @@ impl AgentsView {
 }
 
 impl View for AgentsView {
+    fn handle_control_key(&mut self, key: KeyEvent, ctx: &Ctx) -> Vec<Action> {
+        if self.focus() == Focus::Entries
+            && !self.filter_editing
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(key.code, KeyCode::Left | KeyCode::Right)
+        {
+            return self.handle_key(key, ctx);
+        }
+        vec![]
+    }
     fn overlay_open(&self) -> bool {
-        self.preview.is_open() || self.matrix.hints().is_some() || self.quick.popup.is_some()
+        self.view_menu.is_open()
+            || self.preview.is_open()
+            || self.matrix.hints().is_some()
+            || self.quick.popup.is_some()
     }
     fn mouse_overlay_open(&self) -> bool {
         self.overlay_open() || (self.filter_editing && self.search_panel.completion.active())
@@ -1956,7 +2136,8 @@ impl View for AgentsView {
         Some(&mut self.preview)
     }
     fn actions_menu(&self, ctx: &Ctx) -> Option<Request> {
-        if self.preview.is_open()
+        if self.view_menu.is_open()
+            || self.preview.is_open()
             || self.matrix.hints().is_some()
             || self.quick.popup.is_some()
             || self.filter_editing
@@ -1973,7 +2154,8 @@ impl View for AgentsView {
         self.entry_menu(scoped.as_ref().unwrap_or(ctx))
     }
     fn context_menu(&mut self, x: u16, y: u16, ctx: &Ctx) -> Option<Request> {
-        if self.preview.is_open()
+        if self.view_menu.is_open()
+            || self.preview.is_open()
             || self.matrix.hints().is_some()
             || self.quick.popup.is_some()
             || !self.left.contains((x, y).into())
@@ -1983,7 +2165,10 @@ impl View for AgentsView {
         }
         let index = self.entries.hit(x, y)?;
         if self.entry_layout == UiLayout::List
-            && self.entries.cell(index).is_some_and(|cell| y >= cell.y + 4)
+            && self
+                .entries
+                .cell(index)
+                .is_some_and(|cell| y.saturating_sub(cell.y) + self.entries.top_clip(index) >= 4)
         {
             return None;
         }
@@ -1994,7 +2179,12 @@ impl View for AgentsView {
             settings: ctx.settings,
         });
         let ctx = scoped.as_ref().unwrap_or(ctx);
-        self.rows(ctx).get(index)?;
+        if !matches!(
+            self.entries.entries.get(index),
+            Some(GroupedEntry::Skill { .. })
+        ) {
+            return None;
+        }
         self.entries.select(Some(index));
         self.set_focus(Focus::Entries);
         self.filter_editing = false;
@@ -2042,6 +2232,25 @@ impl View for AgentsView {
         self.refresh_scope(ctx);
     }
     fn handle_key(&mut self, k: KeyEvent, ctx: &Ctx) -> Vec<Action> {
+        if self.view_menu.is_open() || k.code == KeyCode::F(2) {
+            let data = self.scoped.clone();
+            let scoped = data.as_ref().map(|d| Ctx {
+                ws: &d.0,
+                snap: &d.1,
+                settings: ctx.settings,
+            });
+            let ctx = scoped.as_ref().unwrap_or(ctx);
+            if self.view_menu.is_open() {
+                let event = self.view_menu.key(k, &self.view_menu_rows(ctx));
+                return self.handle_view_menu_event(event, ctx);
+            }
+            // Like Library, F2 replaces preview/completion. Matrix and group
+            // popup retain input ownership until dismissed.
+            if self.matrix.hints().is_none() && self.quick.popup.is_none() {
+                self.open_view_menu(ctx);
+                return vec![];
+            }
+        }
         if self.quick.popup.is_some() {
             let data = self.scoped.clone();
             let scoped = data.as_ref().map(|d| Ctx {
@@ -2115,6 +2324,17 @@ impl View for AgentsView {
         self.scoped_actions(actions, scoped.as_ref().unwrap_or(ctx))
     }
     fn handle_mouse(&mut self, m: MouseEvent, ctx: &Ctx) -> Vec<Action> {
+        if self.view_menu.is_open() {
+            let data = self.scoped.clone();
+            let scoped = data.as_ref().map(|d| Ctx {
+                ws: &d.0,
+                snap: &d.1,
+                settings: ctx.settings,
+            });
+            let ctx = scoped.as_ref().unwrap_or(ctx);
+            let event = self.view_menu.mouse(m, &self.view_menu_rows(ctx));
+            return self.handle_view_menu_event(event, ctx);
+        }
         if self.quick.popup.is_some() {
             let data = self.scoped.clone();
             let scoped = data.as_ref().map(|d| Ctx {
@@ -2199,6 +2419,15 @@ impl View for AgentsView {
                 Paragraph::new("No installed agents detected.").style(ctx.settings.theme.dim()),
                 area,
             );
+            if self.view_menu.is_open() {
+                self.view_menu.draw(
+                    f,
+                    area,
+                    &self.view_menu_rows(ctx),
+                    &ctx.settings.theme,
+                    ctx.settings.ui.icons,
+                );
+            }
             return;
         }
         let data = self.scoped.clone();
@@ -2212,6 +2441,16 @@ impl View for AgentsView {
             f.render_widget(
                 Paragraph::new(error.clone()).style(ctx.settings.theme.err()),
                 self.left,
+            );
+        }
+        if self.view_menu.is_open() {
+            let ctx = scoped.as_ref().unwrap_or(ctx);
+            self.view_menu.draw(
+                f,
+                area,
+                &self.view_menu_rows(ctx),
+                &ctx.settings.theme,
+                ctx.settings.ui.icons,
             );
         }
     }
@@ -2417,7 +2656,10 @@ mod overflow_tests {
                 assert!(text.contains("Print documents"));
             }
             if layout == UiLayout::List {
-                let cell = view.entries.cell(0).unwrap();
+                let cell = view
+                    .entries
+                    .cell(view.entries.first_skill().unwrap())
+                    .unwrap();
                 assert_eq!(cell.height, 5);
                 assert!(line.contains("▸  ●"), "{line}");
                 let separator = (cell.x..cell.right())
@@ -2519,8 +2761,7 @@ mod overflow_tests {
         ] {
             let rows = view.rows(&ctx);
             let index = rows.iter().position(|r| r.name == name).unwrap();
-            view.entries.first(rows.len());
-            view.entries.move_by(index as i32, rows.len());
+            view.entries.select(view.entries.find_skill(index, None));
             assert!(view.handle_key(key(KeyCode::Enter), &ctx).is_empty());
             terminal
                 .draw(|f| view.preview.draw(f, f.area(), &ctx))
@@ -2674,6 +2915,7 @@ mod overflow_tests {
             scope: "sample".into(),
             ..Default::default()
         };
+        view.organization.grouping = GroupMode::None;
         view.refresh(&ctx);
         let mut checked_partial = false;
         for height in 28..34 {
@@ -2689,8 +2931,17 @@ mod overflow_tests {
                 .collect();
             assert!(!text.contains("empty-group"));
             assert!(!text.contains("uninstalled-group"));
-            let full = view.entries.visible();
-            if let Some(cell) = view.entries.cell(full.end)
+            let full_end = view
+                .entries
+                .visible_entries()
+                .filter(|&i| {
+                    view.entries
+                        .cell(i)
+                        .is_some_and(|cell| cell.height == settings.layout.card_height)
+                })
+                .last()
+                .map_or(0, |i| i + 1);
+            if let Some(cell) = view.entries.cell(full_end)
                 && cell.height >= 2
             {
                 checked_partial = true;
@@ -2698,7 +2949,7 @@ mod overflow_tests {
                 let name: String = (cell.x..cell.right())
                     .map(|x| buffer[(x, cell.y + 1)].symbol())
                     .collect();
-                assert!(name.contains(&format!("skill-{:02}", full.end)));
+                assert!(name.contains(&format!("skill-{full_end:02}")));
             }
         }
         assert!(checked_partial);
@@ -2840,6 +3091,7 @@ mod deployment_scope_tests {
         let (_tmp, ws) = selection_fixture(&["alpha", "beta"], &["beta"]);
         let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
         let mut view = AgentsView::default();
+        view.organization.grouping = GroupMode::None;
         let snap = ws.scan().unwrap();
         view.refresh_current(&Ctx {
             ws: &ws,
@@ -2870,6 +3122,7 @@ mod deployment_scope_tests {
             selection_fixture(&["alpha", "beta", "gamma"], &["alpha", "beta", "gamma"]);
         let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
         let mut view = AgentsView::default();
+        view.organization.grouping = GroupMode::None;
         let snap = ws.scan().unwrap();
         view.refresh_current(&Ctx {
             ws: &ws,
@@ -3180,6 +3433,18 @@ mod deployment_scope_tests {
         view.handle_key_current(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &ctx);
         assert_eq!(view.focus(), Focus::Entries);
         view.handle_key_current(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &ctx);
+        assert!(matches!(
+            view.entries.selected_entry(),
+            Some(GroupedEntry::Header { .. })
+        ));
+        // Filtering preserves the prior skill/group anchor; walk all the way
+        // through any earlier groups before leaving the top of the panel.
+        for _ in 0..view.entries.entries.len() + 1 {
+            if view.focus() != Focus::Entries {
+                break;
+            }
+            view.handle_key_current(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &ctx);
+        }
         assert_eq!(view.focus(), Focus::Filters);
         view.handle_key_current(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &ctx);
         assert!(view.filter_editing);
