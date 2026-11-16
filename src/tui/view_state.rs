@@ -433,7 +433,11 @@ mod tests {
         let b = dir
             .path()
             .join(std::ffi::OsString::from_vec(vec![b'a', 0xfe]));
-        std::fs::create_dir(&a).unwrap();
+        // APFS and other UTF-8-only file systems reject these names.
+        match std::fs::create_dir(&a) {
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => return,
+            result => result.unwrap(),
+        }
         std::fs::create_dir(&b).unwrap();
         assert_ne!(
             Store::new(store.path.clone(), &a).unwrap().library,
