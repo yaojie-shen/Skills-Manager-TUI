@@ -1,10 +1,17 @@
 //! Context menu presentation and input. Commands are dispatched by the owning view.
-//! Shortcuts and selected action/disabled explanations belong to the app footer.
+//! Rows right-align their menu keys before a blank margin; the app footer keeps
+//! navigation hints and the selected action or disabled explanation.
 use crate::tui::app::Hints;
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{PopupSurface, fit, width};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph};
+use ratatui::{
+    Frame,
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+    widgets::Paragraph,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -85,6 +92,18 @@ pub struct Request {
     pub items: Vec<Item>,
 }
 impl Request {
+    /// Only the first item for each character can be reached by that menu key.
+    pub fn item_keys(&self) -> Vec<Option<char>> {
+        let mut seen = std::collections::BTreeSet::new();
+        self.items
+            .iter()
+            .map(|item| match item.shortcut {
+                KeyCode::Char(key) if seen.insert(key) => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn allows(&self, command: Command) -> bool {
         self.items
             .iter()
@@ -193,11 +212,18 @@ impl ContextMenu {
     }
     pub fn draw(&mut self, f: &mut Frame, bounds: Rect, th: &Theme) {
         self.hits.clear();
+        let keys = self.request.item_keys();
+        let key_width = keys
+            .iter()
+            .flatten()
+            .map(|key| width(&key.to_string()))
+            .max();
+        let key_column = key_width.map_or(0, |width| width + 3);
         let wanted = self
             .request
             .items
             .iter()
-            .map(|i| width(&i.label) + 4)
+            .map(|i| width(&i.label) + key_column + 4)
             .chain([
                 width(&self.request.title) + 4,
                 width(&self.request.detail) + 4,
@@ -239,6 +265,12 @@ impl ContextMenu {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
+        // Keep at least three label columns beside the marker and menu key.
+        let key_column = if inner.width as usize >= 2 + key_column + 3 {
+            key_column
+        } else {
+            0
+        };
         let show_detail = has_detail && inner.height >= 3;
         let rows = inner.height.saturating_sub(u16::from(show_detail)) as usize;
         if show_detail {
@@ -280,9 +312,8 @@ impl ContextMenu {
             };
             let item = &self.request.items[index];
             let marker = if index == self.selected { "›" } else { " " };
-            let budget = (inner.width as usize).saturating_sub(2);
+            let budget = (inner.width as usize).saturating_sub(2 + key_column);
             let label = fit(&item.label, budget);
-            let text = format!("{marker} {label}");
             let mut style = Style::default();
             if item.danger {
                 style = style.fg(th.err);
@@ -296,10 +327,25 @@ impl ContextMenu {
                     style = style.add_modifier(ratatui::style::Modifier::DIM);
                 }
             }
-            f.render_widget(
-                Paragraph::new(Line::raw(fit(&text, inner.width as usize))).style(style),
-                rect,
-            );
+            let text = if key_column > 0 {
+                let key = keys[index].map_or_else(String::new, |key| key.to_string());
+                let gap = " ".repeat(inner.width as usize - 3 - width(&label) - width(&key));
+                let key_style = if item.disabled.is_some() {
+                    style
+                } else {
+                    th.key_hint()
+                };
+                Line::from(vec![
+                    Span::raw(format!("{marker} ")),
+                    Span::raw(label),
+                    Span::raw(gap),
+                    Span::styled(key, key_style),
+                    Span::raw(" "),
+                ])
+            } else {
+                Line::raw(fit(&format!("{marker} {label}"), inner.width as usize))
+            };
+            f.render_widget(Paragraph::new(text).style(style), rect);
             self.hits.push((rect, index));
         }
         // Keep overflow discoverable without a second, local help row.
@@ -374,6 +420,162 @@ mod tests {
             .map(|c| c.symbol())
             .collect()
     }
+    fn buffer(menu: &mut ContextMenu, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|f| menu.draw(f, f.area(), &Theme::default()))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row(buffer: &ratatui::buffer::Buffer, rect: Rect) -> String {
+        (rect.x..rect.right())
+            .map(|x| buffer[(x, rect.y)].symbol())
+            .collect()
+    }
+
+    #[test]
+    fn menu_keys_match_first_char_dispatch_and_align_keyless_rows() {
+        let mut m = menu();
+        m.request.items.extend([
+            Item::new(Command::Merge, "Merge", KeyCode::Null, true, "", 2),
+            Item::new(
+                Command::Rename,
+                "Duplicate",
+                KeyCode::Char('u'),
+                true,
+                "",
+                2,
+            ),
+            Item::new(Command::Note, "Shell", KeyCode::Char('!'), true, "", 2),
+            Item::new(Command::Source, "Function", KeyCode::F(2), true, "", 2),
+        ]);
+        for screen_width in [36, 60] {
+            let b = buffer(&mut m, screen_width, 24);
+            for (index, (prefix, key)) in [
+                ("› View", " "),
+                ("  Check", "u"),
+                ("  Update", "U"),
+                ("  Delete", "x"),
+                ("  Merge", " "),
+                ("  Duplicate", " "),
+                ("  Shell", "!"),
+                ("  Function", " "),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rect = m.hits.iter().find(|(_, i)| *i == index).unwrap().0;
+                assert!(row(&b, rect).starts_with(prefix), "{}", row(&b, rect));
+                assert_eq!(b[(rect.right() - 2, rect.y)].symbol(), key);
+                assert_eq!(b[(rect.right() - 1, rect.y)].symbol(), " ");
+            }
+        }
+        assert!(matches!(
+            m.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE)),
+            MenuEvent::Execute(Command::Check)
+        ));
+    }
+
+    #[test]
+    fn keyless_menu_preserves_label_positions_and_width() {
+        let mut m = menu();
+        m.request.items = vec![
+            Item::new(Command::Open, "View", KeyCode::Enter, true, "", 0),
+            Item::new(Command::Merge, "Merge", KeyCode::Null, true, "", 0),
+        ];
+        let b = buffer(&mut m, 80, 24);
+        assert_eq!(m.area.width, 36);
+        assert!(row(&b, m.hits[0].0).starts_with("› View"));
+        assert!(row(&b, m.hits[1].0).starts_with("  Merge"));
+    }
+
+    #[test]
+    fn menu_key_cells_follow_enabled_selected_disabled_and_danger_styles() {
+        let th = Theme::default();
+        for (selected, disabled, danger) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let mut m = menu();
+            m.selected = if selected { 1 } else { 0 };
+            m.request.items[1].disabled = disabled.then(|| "Disabled".into());
+            m.request.items[1].danger = danger;
+            let b = buffer(&mut m, 80, 24);
+            let rect = m.hits.iter().find(|(_, i)| *i == 1).unwrap().0;
+            let key = &b[(rect.right() - 2, rect.y)];
+            let label = &b[(rect.x + 2, rect.y)];
+            assert_eq!(key.symbol(), "u");
+            assert_eq!(label.symbol(), "C");
+            if disabled {
+                assert_eq!(key.style(), label.style());
+                assert_eq!(
+                    key.fg,
+                    if selected {
+                        th.selection_fg
+                    } else {
+                        th.placeholder
+                    }
+                );
+                assert_eq!(
+                    key.modifier.contains(ratatui::style::Modifier::DIM),
+                    selected
+                );
+            } else {
+                assert_eq!(key.fg, th.accent);
+                assert!(key.modifier.contains(ratatui::style::Modifier::BOLD));
+                if danger && !selected {
+                    assert_eq!(label.fg, th.err);
+                }
+            }
+            if selected {
+                for x in rect.x..rect.right() {
+                    assert_eq!(b[(x, rect.y)].bg, th.selection_bg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_column_contributes_to_width_and_cjk_labels_truncate_before_key() {
+        let mut m = menu();
+        m.request.items = vec![Item::new(
+            Command::Rename,
+            "名".repeat(20),
+            KeyCode::Char('r'),
+            true,
+            "",
+            0,
+        )];
+        for screen_width in [36, 60, 80] {
+            let b = buffer(&mut m, screen_width, 24);
+            assert_eq!(m.area.width, screen_width.min(48));
+            let rect = m.hits[0].0;
+            let text = row(&b, rect);
+            assert!(text.starts_with("› 名"));
+            assert_eq!(b[(rect.right() - 2, rect.y)].symbol(), "r");
+            assert_eq!(b[(rect.right() - 1, rect.y)].symbol(), " ");
+            assert_eq!(b[(rect.right() - 3, rect.y)].symbol(), " ");
+            assert_eq!(b[(rect.right() - 4, rect.y)].symbol(), " ");
+            assert_eq!(text.contains('…'), screen_width == 36);
+        }
+        for screen_width in [10, 11] {
+            let b = buffer(&mut m, screen_width, 4);
+            let text = row(&b, m.hits[0].0);
+            assert!(text.starts_with("› 名"));
+            assert_eq!(text.contains('r'), screen_width == 11);
+        }
+        for w in 0..=10 {
+            for h in 0..=4 {
+                buffer(&mut m, w, h);
+            }
+        }
+    }
+
     #[test]
     fn context_menu_clamps_and_scrolls_on_small_screens() {
         let mut m = menu();
@@ -411,8 +613,8 @@ mod tests {
         assert!(!rendered.contains("Click or shown keys run"));
         assert!(!rendered.contains("↑↓ choose"));
         assert!(!rendered.contains("shortcut run"));
-        assert!(!rendered.contains(" u "));
-        assert!(!rendered.contains(" U "));
+        assert!(rendered.contains("  Check                         u "));
+        assert!(rendered.contains("› Update                        U "));
         assert!(matches!(
             m.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
             MenuEvent::Stay
@@ -480,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_menu_is_centered_and_exposes_keys_only_as_hints() {
+    fn keyboard_menu_is_centered_and_keeps_navigation_in_footer() {
         let mut m = ContextMenu::keyboard(menu().request);
         let rendered = draw(&mut m, 80, 24);
         assert_eq!(m.area.x, (80 - m.area.width) / 2);

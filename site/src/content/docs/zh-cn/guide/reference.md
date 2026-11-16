@@ -68,7 +68,7 @@ incident-triage  local                   [operations]  Triage production inciden
 
 ## TUI 按键
 
-快捷键提示只显示在屏幕底部，并随当前获得焦点的页面、面板或弹窗更新。
+快捷键提示显示在屏幕底部，并随当前获得焦点的页面、面板或弹窗更新；Actions 菜单也会在各选项旁显示对应的快捷键。
 
 | 按键 | 动作 |
 | --- | --- |

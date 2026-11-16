@@ -68,6 +68,10 @@ mod terminal_acceptance_tests;
 #[path = "terminal_app_tests.rs"]
 mod terminal_app_tests;
 
+#[cfg(test)]
+#[path = "context_menu_key_tests.rs"]
+mod context_menu_key_tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppFocus {
     Tabs,
@@ -3159,10 +3163,18 @@ impl App {
             lines.push(String::new());
             lines.push(menu.request.title.clone());
             lines.push(menu.request.detail.clone());
-            for item in &menu.request.items {
+            let keys = menu.request.item_keys();
+            let key_column = keys
+                .iter()
+                .flatten()
+                .map(|key| width(&key.to_string()))
+                .max()
+                .map_or(0, |width| width + 2);
+            for (item, key) in menu.request.items.iter().zip(keys) {
+                let key = key.map_or_else(String::new, |key| key.to_string());
+                let gap = " ".repeat(key_column - width(&key));
                 lines.push(format!(
-                    "{}  {}{}",
-                    item.shortcut,
+                    "{key}{gap}{}{}",
                     item.label,
                     item.disabled
                         .as_ref()
@@ -5250,18 +5262,173 @@ mod escape_hierarchy_tests {
     }
 
     #[test]
-    fn group_delete_uses_capital_d_while_x_is_reserved_for_members() {
+    fn x_deletes_groups_safely_and_only_removes_members_in_member_panels() {
+        use crate::tui::widgets::ButtonIntent;
+
         for tab in [Tab::Tags, Tab::Presets] {
-            let (_root, mut app) = app();
-            app.apply(Action::SwitchTab(tab));
-            key(&mut app, KeyCode::Enter);
-            key(&mut app, KeyCode::Char('x'));
-            assert!(app.modal.is_none(), "x must not delete the {tab:?} group");
-            key(&mut app, KeyCode::Char('D'));
-            assert!(
-                matches!(app.modal, Some(Modal::ConfirmWrite { .. })),
-                "D should confirm deletion of the {tab:?} group"
-            );
+            for remove_key in [KeyCode::Char('x'), KeyCode::Delete] {
+                let (_root, mut app) = app();
+                let (tx, rx) = std::sync::mpsc::channel();
+                app.tx = tx;
+                let group_path = match tab {
+                    Tab::Tags => app.ws.tags.path("sample"),
+                    Tab::Presets => app.ws.presets.path("sample"),
+                    _ => unreachable!(),
+                };
+                let before = std::fs::read(&group_path).unwrap();
+                app.apply(Action::SwitchTab(tab));
+                key(&mut app, KeyCode::Enter);
+                for code in [KeyCode::Char('D'), KeyCode::Delete] {
+                    key(&mut app, code);
+                    assert!(
+                        app.modal.is_none(),
+                        "{tab:?}: {code:?} must not delete a group"
+                    );
+                }
+                for modifiers in [
+                    KeyModifiers::CONTROL,
+                    KeyModifiers::ALT,
+                    KeyModifiers::SUPER,
+                ] {
+                    app.handle(Msg::Key(KeyEvent::new(KeyCode::Char('x'), modifiers)));
+                    assert!(app.modal.is_none(), "{tab:?}: modified x must not delete");
+                }
+                for via_menu in [false, true] {
+                    for cancel in [KeyCode::Esc, KeyCode::Enter] {
+                        if via_menu {
+                            key(&mut app, KeyCode::Char('a'));
+                            assert!(app.context_menu.is_some());
+                            key(&mut app, KeyCode::Char('D'));
+                            assert!(app.modal.is_none());
+                            assert!(app.context_menu.is_some());
+                        }
+                        key(&mut app, KeyCode::Char('x'));
+                        assert!(
+                            matches!(app.modal, Some(Modal::ConfirmWrite {
+                                btn: 1,
+                                intent: ButtonIntent::Danger,
+                                ref apply_label,
+                                ..
+                            }) if apply_label == "Delete"),
+                            "{tab:?}: x must confirm group deletion with Cancel focused"
+                        );
+                        key(&mut app, cancel);
+                        assert!(app.modal.is_none());
+                        app.benchmark_drain(&rx);
+                        assert_eq!(std::fs::read(&group_path).unwrap(), before);
+                    }
+                }
+                key(&mut app, KeyCode::Right);
+                key(&mut app, KeyCode::Char('m'));
+                key(&mut app, remove_key);
+                assert!(
+                    app.modal.is_none(),
+                    "{tab:?}: no checked members must not delete"
+                );
+                app.benchmark_drain(&rx);
+                assert_eq!(std::fs::read(&group_path).unwrap(), before);
+                key(&mut app, KeyCode::Esc);
+                key(&mut app, remove_key);
+                assert!(
+                    app.modal.is_none(),
+                    "{tab:?}: remove member must not delete group"
+                );
+                app.benchmark_drain(&rx);
+                let members = match tab {
+                    Tab::Tags => app.ws.tags.load("sample").unwrap().unwrap().skills,
+                    Tab::Presets => app.ws.presets.load("sample").unwrap().unwrap().skills,
+                    _ => unreachable!(),
+                };
+                assert!(
+                    members.is_empty(),
+                    "{tab:?}: selected member must be removed"
+                );
+                assert!(app.ws.root.join("sample/SKILL.md").is_file());
+                let empty_group = std::fs::read(&group_path).unwrap();
+                key(&mut app, KeyCode::Char('x'));
+                assert!(
+                    app.modal.is_none(),
+                    "{tab:?}: empty panel must not delete group"
+                );
+                app.benchmark_drain(&rx);
+                assert_eq!(std::fs::read(&group_path).unwrap(), empty_group);
+            }
+        }
+    }
+
+    #[test]
+    fn x_removes_sources_only_after_a_cancel_default_confirmation() {
+        use crate::tui::widgets::ButtonIntent;
+        use skills::repository::Repository;
+
+        let root = skills::ops::DownloadDir::new("source-delete-key").unwrap();
+        Config {
+            agents: vec![],
+            ..Default::default()
+        }
+        .save(root.path())
+        .unwrap();
+        let ws = Workspace::open(root.path()).unwrap();
+        Repository {
+            alias: "demo".into(),
+            name: Some("Demo skills".into()),
+            kind: skills::meta::SourceKind::Git,
+            url: "https://example.test/demo.git".into(),
+            branch: "main".into(),
+        }
+        .save(&ws)
+        .unwrap();
+        let skill_dir = root.path().join("repos/demo/repo-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: repo-skill\ndescription: Sample skill\n---\nBody",
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(ws, tx).unwrap();
+        app.apply(Action::SwitchTab(Tab::Repos));
+        key(&mut app, KeyCode::Enter);
+        for code in [KeyCode::Char('D'), KeyCode::Delete] {
+            key(&mut app, code);
+            app.benchmark_drain(&rx);
+            assert!(app.modal.is_none(), "{code:?} must not remove a source");
+        }
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+        ] {
+            app.handle(Msg::Key(KeyEvent::new(KeyCode::Char('x'), modifiers)));
+            app.benchmark_drain(&rx);
+            assert!(app.modal.is_none(), "modified x must not remove a source");
+        }
+        for via_menu in [false, true] {
+            for cancel in [KeyCode::Esc, KeyCode::Enter] {
+                if via_menu {
+                    key(&mut app, KeyCode::Char('a'));
+                    assert!(app.context_menu.is_some());
+                    key(&mut app, KeyCode::Char('D'));
+                    app.benchmark_drain(&rx);
+                    assert!(app.modal.is_none());
+                    assert!(app.context_menu.is_some());
+                }
+                key(&mut app, KeyCode::Char('x'));
+                app.benchmark_drain(&rx);
+                assert!(matches!(app.modal, Some(Modal::ConfirmWrite {
+                    btn: 1,
+                    intent: ButtonIntent::Danger,
+                    ref apply_label,
+                    ..
+                }) if apply_label == "Remove source and skills"));
+                key(&mut app, cancel);
+                app.benchmark_drain(&rx);
+                assert!(app.modal.is_none());
+                assert!(skill_dir.join("SKILL.md").is_file());
+                let repositories = Repository::list(root.path()).unwrap();
+                assert_eq!(repositories.len(), 1);
+                assert_eq!(repositories[0].alias, "demo");
+            }
         }
     }
 

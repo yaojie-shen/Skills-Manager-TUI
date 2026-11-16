@@ -1,4 +1,5 @@
-//! Shortcut hints belong only to the app footer; components render no key legends.
+//! Shortcut hints belong to the app footer; components render no key legends
+//! except each Actions-menu item's own menu key.
 //! Shared semantic presentation and rendering; pages only supply data and layout.
 
 //! Shared semantic presentation. Pages pass content, selection and search state;

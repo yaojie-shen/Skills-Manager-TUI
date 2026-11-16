@@ -467,7 +467,7 @@ impl View for TagsView {
                 Item::new(
                     Command::Remove,
                     "Delete tag",
-                    KeyCode::Char('D'),
+                    KeyCode::Char('x'),
                     editable,
                     "The untagged group cannot be deleted",
                     2,
@@ -724,7 +724,7 @@ impl View for TagsView {
                 None => vec![],
             },
             KeyCode::Char('C') => self.ask_color(ctx),
-            KeyCode::Char('D') => match self.actionable_tag() {
+            KeyCode::Char('x') => match self.actionable_tag() {
                 Some(t) => vec![Action::OpenModal(Box::new(Modal::delete_tag(&t)))],
                 None => vec![],
             },
@@ -851,7 +851,7 @@ impl View for TagsView {
                 ("↑↓/j/k", "select"),
                 ("a", "actions"),
                 ("c", "create"),
-                ("D", "delete tag"),
+                ("x", "delete tag"),
                 ("Enter/→", "skills"),
                 ("/", "filter"),
                 ("Esc/q", "back"),
@@ -1012,7 +1012,7 @@ mod snapshot_tests {
                 .iter()
                 .find(|item| item.command == Command::Remove)
                 .map(|item| item.shortcut),
-            Some(KeyCode::Char('D'))
+            Some(KeyCode::Char('x'))
         );
     }
 }

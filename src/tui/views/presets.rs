@@ -424,7 +424,7 @@ impl View for PresetsView {
                 Item::new(
                     Command::Remove,
                     "Delete preset",
-                    KeyCode::Char('D'),
+                    KeyCode::Char('x'),
                     true,
                     "",
                     2,
@@ -671,9 +671,9 @@ impl View for PresetsView {
                 self.with_selected(|p| Modal::preset_description(&p.name, p.description.as_deref()))
             }
             KeyCode::Char('r') => self.with_selected(|p| Modal::rename_preset(&p.name)),
-            // Deleting a whole preset is the one destructive key here, and it
-            // is the capital so a slip on `x` in the member list cannot reach it.
-            KeyCode::Char('D') => match self.selected() {
+            // Member focus owns removal above; group deletion opens a
+            // destructive confirmation with Cancel focused.
+            KeyCode::Char('x') => match self.selected() {
                 Some(p) => vec![Action::OpenModal(Box::new(Modal::delete_preset(&p.name)))],
                 None => vec![],
             },
@@ -814,7 +814,7 @@ impl View for PresetsView {
                 ("↑↓/j/k", "select"),
                 ("a", "actions"),
                 ("c", "create"),
-                ("D", "delete preset"),
+                ("x", "delete preset"),
                 ("Enter/→", "members"),
                 ("/", "filter"),
                 ("Esc/q", "back"),
@@ -968,7 +968,7 @@ mod tests {
                 .iter()
                 .find(|item| item.command == Command::Remove)
                 .map(|item| item.shortcut),
-            Some(KeyCode::Char('D'))
+            Some(KeyCode::Char('x'))
         );
         assert!(request.items.iter().any(|item| item.disabled.is_some()));
         assert!(matches!(
@@ -1353,10 +1353,16 @@ mod tag_group_tests {
             );
             assert!(!view.filter.editing);
         }
-        assert!(
-            view.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &ctx)
-                .is_empty()
-        );
+        let actions = view.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &ctx);
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::OpenModal(modal)]
+                if matches!(modal.as_ref(), Modal::ConfirmWrite {
+                    btn: 1,
+                    intent: crate::tui::widgets::ButtonIntent::Danger,
+                    ..
+                })
+        ));
         assert_eq!(std::fs::read(ws.presets.path("work")).unwrap(), before);
         assert_eq!(view.visible_members, ["alpha", "beta"]);
     }

@@ -483,7 +483,7 @@ impl View for ReposView {
                 Item::new(
                     Command::Remove,
                     "Remove local source and skills…",
-                    KeyCode::Char('D'),
+                    KeyCode::Char('x'),
                     registered,
                     "This source is not registered",
                     2,
@@ -673,13 +673,13 @@ impl View for ReposView {
             | KeyCode::Char('f')
             | KeyCode::Char('u')
             | KeyCode::Char('i')
-            | KeyCode::Char('D') => {
+            | KeyCode::Char('x') => {
                 if let Some(alias) = self.selected().and_then(|project| project.alias.clone()) {
                     let command = match k.code {
                         KeyCode::Char('r') => Command::Rename,
                         KeyCode::Char('f') => Command::Refresh,
                         KeyCode::Char('u') => Command::Check,
-                        KeyCode::Char('D') => Command::Remove,
+                        KeyCode::Char('x') => Command::Remove,
                         _ => Command::Source,
                     };
                     return self.context_execute(&Target::Repository(alias), command, ctx);
@@ -859,7 +859,7 @@ impl View for ReposView {
             ("f", "refresh source"),
             ("u", "check"),
             ("i", "install more"),
-            ("D", "remove source"),
+            ("x", "remove source"),
             ("/", "filter sources"),
             ("Esc/q", "clear/back"),
         ]

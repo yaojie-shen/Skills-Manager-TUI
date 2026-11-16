@@ -68,7 +68,7 @@ Filters include `tag:`, `preset:`, `repo:`, `agent:`, `status:`, and `source:`. 
 
 ## TUI controls
 
-Keyboard hints appear only in the bottom bar and follow the focused page, panel, or dialog.
+Keyboard hints appear in the bottom bar and follow the focused page, panel, or dialog; Actions menus also show each item’s key beside it.
 
 | Key | Action |
 | --- | --- |
