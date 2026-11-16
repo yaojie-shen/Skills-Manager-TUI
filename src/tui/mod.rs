@@ -5,7 +5,9 @@
 //! into view changes and resolves `settings`; `views` arrange shared `components`
 //! and handle page input; `modal` implements overlays. Components read the same
 //! settings snapshot and own presentation rules, independent of page modules.
-//! All writes go through `skills::ops`, like the CLI, with fresh validation there.
+//! Library/deployment writes go through `skills::ops`, like the CLI, with fresh
+//! validation there. Disposable main-Library view preferences use local state
+//! outside the Library and never participate in its mutations or sync.
 
 mod app;
 mod backend;
@@ -28,6 +30,7 @@ mod sync_picker;
 mod text;
 mod theme;
 mod toast;
+mod view_state;
 mod views;
 mod widgets;
 
@@ -47,6 +50,17 @@ type Term = ratatui::Terminal<backend::WideCellBackend<std::io::Stdout>>;
 pub fn run(ws: skills::Workspace, launch_dir: Option<&std::path::Path>) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut app = app::App::new_with_launch_directory(ws, tx.clone(), launch_dir)?;
+    let xdg = std::env::var_os("XDG_STATE_HOME");
+    let home = std::env::var_os("HOME");
+    if let Some(path) = view_state::state_path(xdg.as_deref(), home.as_deref()) {
+        match view_state::Store::new(path, &app.ws.root) {
+            Ok(store) => app.enable_view_state(store),
+            Err(error) => app.toast(
+                format!("Local view preferences unavailable: {error:#}"),
+                app::Level::Info,
+            ),
+        }
+    }
 
     install_panic_hook();
     let mut terminal = enter()?;

@@ -34,13 +34,22 @@ impl LayoutScope {
 }
 
 /// Only user preferences belong here. Queries, cursors and selection state
-/// remain with the controls that own them. Nothing in this type is persisted.
+/// remain with the controls that own them. The app may persist only the explicit
+/// main-Library layout override; other scopes remain session-only.
 #[derive(Debug, Clone, Default)]
 pub struct SessionSettings {
     layouts: [Option<UiLayout>; 5],
 }
 
 impl SessionSettings {
+    pub(crate) fn library_layout(&self) -> Option<UiLayout> {
+        self.layouts[LayoutScope::Library.index()]
+    }
+
+    pub(crate) fn restore_library_layout(&mut self, layout: Option<UiLayout>) {
+        self.layouts[LayoutScope::Library.index()] = layout;
+    }
+
     pub fn set_layout(&mut self, scope: LayoutScope, layout: UiLayout) {
         self.layouts[scope.index()] = Some(layout);
     }

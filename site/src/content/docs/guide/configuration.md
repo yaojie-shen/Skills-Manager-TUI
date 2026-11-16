@@ -75,7 +75,13 @@ icons = "text"
 | `icons` | Nerd Font icons by default; `text` uses ordinary symbols throughout menus and status labels, with parentheses for tags and slashes for presets regardless of `pill_caps`. |
 | `tags_enabled` | Shows or hides tag classification without deleting tag or preset data. |
 
-A session-only layout change does not update startup configuration.
+Changing layout in the TUI never updates this configuration. The main Library tab saves an explicit layout override locally; until you choose one, it follows `ui.layout`. Other tabs and embedded pickers keep session-only layout choices.
+
+### Local Library view preferences
+
+Main-Library layout, grouping, sorting, group order, and collapsed groups are stored in `$XDG_STATE_HOME/skills-tui/view-state.toml` when `XDG_STATE_HOME` is nonempty and absolute; otherwise an absolute `HOME` supplies `$HOME/.local/state/skills-tui/view-state.toml`. If neither is usable, persistence is disabled. Each canonical Library path has a separate entry, independent of the launch directory or deployment project. Moving a Library starts with defaults. This local file is outside the Library and its Git backup, works without Git, and never changes metadata or schedules sync. Queries, selection, cursor, scroll, focus, and dialogs are excluded; other tabs and embedded pickers are not persisted.
+
+Missing, corrupt, or incompatible state uses existing defaults, with no migration. Startup alone does not write; the next actual preference change recreates corrupt or incompatible data in the current format. Real read, write, and lock errors remain nonfatal and show a bounded notice, without a destructive fallback. Saves take a nonblocking sibling `view-state.lock`, reread valid same-format data to preserve other Libraries, and replace the file atomically. Contention or I/O errors show a bounded notice and leave the UI usable; another preference change retries. Concurrent saves for the same Library are last-successful-save-wins; there are no multi-host or NFS guarantees.
 
 ## Agent paths
 

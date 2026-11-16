@@ -28,6 +28,255 @@ fn app() -> (skills::ops::DownloadDir, App) {
     (root, app)
 }
 
+#[test]
+fn incompatible_state_is_unchanged_until_a_main_library_preference_changes() {
+    use crate::tui::view_state::Store;
+    let (root, mut app) = app();
+    let state = skills::ops::DownloadDir::new("view-state-recreate").unwrap();
+    let path = state.path().join("view-state.toml");
+    let original = "schema = 999\n[libraries]\n";
+    std::fs::write(&path, original).unwrap();
+    app.enable_view_state(Store::new(path.clone(), root.path()).unwrap());
+    assert_eq!(
+        app.library_preferences(),
+        crate::tui::view_state::Preferences::default()
+    );
+    draw(&mut app);
+    app.handle(Msg::Tick);
+    key(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    app.apply(Action::SetLayout {
+        scope: LayoutScope::Library,
+        layout: skills::config::UiLayout::List,
+    });
+    assert_eq!(
+        Store::new(path.clone(), root.path())
+            .unwrap()
+            .load()
+            .unwrap()
+            .layout,
+        Some(skills::config::UiLayout::List)
+    );
+    let document: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(document["schema"].as_integer(), Some(1));
+}
+
+#[test]
+fn view_preferences_restore_without_library_writes_or_transient_state() {
+    use crate::tui::view_state::{Preferences, Store};
+    use crate::tui::views::search::organization::{GroupId, GroupMode, GroupOrder, SortMode};
+    let (root, mut first) = app();
+    let state = skills::ops::DownloadDir::new("app-view-state").unwrap();
+    let path = state.path().join("view-state.toml");
+    let config_before = std::fs::read(root.path().join(".skills-meta/config.toml")).unwrap();
+    let expected = Preferences {
+        layout: Some(skills::config::UiLayout::List),
+        grouping: GroupMode::Tag,
+        sorting: SortMode::NameDesc,
+        group_order: GroupOrder::Count,
+        collapsed: [GroupId::Local, GroupId::Tag("temporarily absent".into())].into(),
+    };
+    Store::new(path.clone(), root.path())
+        .unwrap()
+        .save(&expected)
+        .unwrap();
+    first.enable_view_state(Store::new(path.clone(), root.path()).unwrap());
+    assert_eq!(first.library_preferences(), expected);
+    assert_eq!(
+        first.settings.layout_for(LayoutScope::Library),
+        skills::config::UiLayout::List
+    );
+    let ctx = Ctx {
+        ws: &first.ws,
+        snap: &first.snap,
+        settings: &first.settings,
+    };
+    first.search.set_query("sample", &ctx);
+    first.search.focus_list();
+    draw(&mut first);
+    let before = std::fs::read(&path).unwrap();
+    let lock = path.with_file_name("view-state.lock");
+    std::fs::remove_file(&lock).unwrap();
+    key(&mut first, KeyCode::F(2), KeyModifiers::NONE);
+    key(&mut first, KeyCode::Esc, KeyModifiers::NONE);
+    first.handle(Msg::Tick);
+    key(&mut first, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    first.apply(Action::SetLayout {
+        scope: LayoutScope::Tags,
+        layout: skills::config::UiLayout::Compact,
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(
+        !lock.exists(),
+        "no-op events and other scopes must not even attempt saves"
+    );
+    first.apply(Action::SetLayout {
+        scope: LayoutScope::Library,
+        layout: skills::config::UiLayout::Compact,
+    });
+    assert_eq!(
+        Store::new(path.clone(), root.path())
+            .unwrap()
+            .load()
+            .unwrap()
+            .layout,
+        Some(skills::config::UiLayout::Compact)
+    );
+    assert_eq!(
+        std::fs::read(root.path().join(".skills-meta/config.toml")).unwrap(),
+        config_before
+    );
+    assert!(first.pending_writes.is_empty());
+    assert!(first.root_tasks_running.is_empty());
+    let (tx, _) = std::sync::mpsc::channel();
+    let mut reopened = App::new_with_launch_directory(
+        Workspace::open(root.path()).unwrap(),
+        tx,
+        Some(root.path()),
+    )
+    .unwrap();
+    reopened.enable_view_state(Store::new(path, root.path()).unwrap());
+    assert_eq!(reopened.search.query(), "");
+    assert!(reopened.search.input_focused());
+    assert_eq!(reopened.library_preferences().collapsed, expected.collapsed);
+    reopened.ws.config.tags_enabled = false;
+    reopened.on_snapshot();
+    assert_eq!(reopened.library_preferences().grouping, GroupMode::Tag);
+}
+
+#[test]
+fn view_menu_and_collapse_changes_save_but_startup_and_typing_do_not() {
+    use crate::tui::view_state::Store;
+    use crate::tui::views::search::organization::GroupId;
+    let (root, mut app) = app();
+    let state = skills::ops::DownloadDir::new("app-view-state-input").unwrap();
+    let path = state.path().join("view-state.toml");
+    app.enable_view_state(Store::new(path.clone(), root.path()).unwrap());
+    assert!(!path.exists());
+    key(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.handle(Msg::Tick);
+    assert!(!path.exists());
+    draw(&mut app);
+    open_menu(&mut app);
+    key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(
+        Store::new(path.clone(), root.path())
+            .unwrap()
+            .load()
+            .unwrap()
+            .layout,
+        Some(skills::config::UiLayout::List)
+    );
+    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    let ctx = Ctx {
+        ws: &app.ws,
+        snap: &app.snap,
+        settings: &app.settings,
+    };
+    app.search.set_query("", &ctx);
+    app.search.focus_list();
+    draw(&mut app);
+    key(&mut app, KeyCode::Left, KeyModifiers::CONTROL);
+    assert!(
+        Store::new(path.clone(), root.path())
+            .unwrap()
+            .load()
+            .unwrap()
+            .collapsed
+            .contains(&GroupId::Local)
+    );
+    let before = std::fs::read(&path).unwrap();
+    let ctx = Ctx {
+        ws: &app.ws,
+        snap: &app.snap,
+        settings: &app.settings,
+    };
+    app.search.set_query("no matching skill", &ctx);
+    draw(&mut app);
+    assert!(
+        app.library_preferences()
+            .collapsed
+            .contains(&GroupId::Local)
+    );
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn missing_override_tracks_config_and_scoped_selection_layout_is_not_persisted() {
+    use crate::tui::view_state::Store;
+    let (root, mut app) = app();
+    let state = skills::ops::DownloadDir::new("view-state-scopes").unwrap();
+    let path = state.path().join("view-state.toml");
+    app.enable_view_state(Store::new(path.clone(), root.path()).unwrap());
+    app.ws.config.ui.layout = skills::config::UiLayout::List;
+    app.on_snapshot();
+    assert_eq!(
+        app.settings.layout_for(LayoutScope::Library),
+        skills::config::UiLayout::List
+    );
+    assert_eq!(app.library_preferences().layout, None);
+    assert!(!path.exists());
+    let ctx = Ctx {
+        ws: &app.ws,
+        snap: &app.snap,
+        settings: &app.settings,
+    };
+    app.search
+        .select_scope(vec!["sample".into()], "Selection".into(), None, &ctx);
+    app.apply(Action::SetLayout {
+        scope: LayoutScope::Library,
+        layout: skills::config::UiLayout::Compact,
+    });
+    draw(&mut app);
+    assert!(
+        !path.exists(),
+        "scoped selection must not persist its layout"
+    );
+    app.search.clear_selection();
+    assert_eq!(app.library_preferences().layout, None);
+    assert_eq!(
+        app.settings.layout_for(LayoutScope::Library),
+        skills::config::UiLayout::List
+    );
+}
+
+#[test]
+fn view_state_io_failures_leave_app_usable_and_retry_after_recovery() {
+    use crate::tui::view_state::Store;
+    let (root, mut app) = app();
+    let state = skills::ops::DownloadDir::new("view-state-failure").unwrap();
+    let path = state.path().join("view-state.toml");
+    std::fs::create_dir(&path).unwrap();
+    app.enable_view_state(Store::new(path.clone(), root.path()).unwrap());
+    for layout in [
+        skills::config::UiLayout::List,
+        skills::config::UiLayout::Compact,
+    ] {
+        app.apply(Action::SetLayout {
+            scope: LayoutScope::Library,
+            layout,
+        });
+        assert_eq!(app.settings.layout_for(LayoutScope::Library), layout);
+        draw(&mut app);
+    }
+    assert!(path.is_dir());
+    std::fs::remove_dir(&path).unwrap();
+    app.apply(Action::SetLayout {
+        scope: LayoutScope::Library,
+        layout: skills::config::UiLayout::Grid,
+    });
+    assert_eq!(
+        Store::new(path, root.path())
+            .unwrap()
+            .load()
+            .unwrap()
+            .layout,
+        Some(skills::config::UiLayout::Grid)
+    );
+}
+
 fn draw(app: &mut App) -> String {
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();

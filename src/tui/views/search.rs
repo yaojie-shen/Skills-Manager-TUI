@@ -1,13 +1,13 @@
 //! Library tab: input, result organization, cards and preview.
 //!
 //! Search hits stay unique for counts, selection and bulk actions. The main
-//! Library view projects those hits into session-only groups and sort orders;
+//! Library view projects those hits into preference-driven groups and sort orders;
 //! tag and preset projections may repeat display rows for one hit. Embedded
 //! panels keep their existing flat grid. Organization uses only the current
 //! snapshot and never performs I/O, rebuilds the search index or writes config.
 mod context;
 mod grouped_grid;
-mod organization;
+pub(crate) mod organization;
 #[cfg(test)]
 mod organization_tests;
 mod view_menu;
@@ -127,6 +127,7 @@ pub struct SearchView {
     area: Rect,
     picker_rect: Rect,
     scope: Option<(BTreeSet<String>, String)>,
+    scope_layout: Option<UiLayout>,
     checked: BTreeSet<String>,
     batch_buttons: Vec<(Rect, char)>,
     choice_focus: ChoiceFocus,
@@ -171,6 +172,7 @@ impl Default for SearchView {
             area: Rect::default(),
             picker_rect: Rect::default(),
             scope: None,
+            scope_layout: None,
             checked: BTreeSet::new(),
             batch_buttons: Vec::new(),
             choice_focus: ChoiceFocus::List,
@@ -204,6 +206,35 @@ enum SelectionAnchor {
 }
 
 impl SearchView {
+    /// A narrow snapshot independent of queries, selection, pickers and layout
+    /// defaults. Collapsed identities survive filters and absent inventory rows.
+    pub(crate) fn preferences(
+        &self,
+        layout: Option<UiLayout>,
+    ) -> crate::tui::view_state::Preferences {
+        crate::tui::view_state::Preferences {
+            layout,
+            grouping: self.organization.grouping,
+            sorting: self.organization.sorting,
+            group_order: self.organization.group_order,
+            collapsed: self.collapsed.clone(),
+        }
+    }
+
+    pub(crate) fn restore_preferences(
+        &mut self,
+        preferences: &crate::tui::view_state::Preferences,
+        ctx: &Ctx,
+    ) {
+        self.organization = OrganizationSettings {
+            grouping: preferences.grouping,
+            sorting: preferences.sorting,
+            group_order: preferences.group_order,
+        };
+        self.collapsed = preferences.collapsed.clone();
+        self.rebuild_organization(ctx, None);
+    }
+
     pub fn draw_with_content_header(
         &mut self,
         f: &mut Frame,
@@ -687,7 +718,17 @@ impl SearchView {
         )]
     }
 
+    pub(crate) fn set_scoped_layout(&mut self, layout: UiLayout) -> bool {
+        if self.scope.is_some() {
+            self.scope_layout = Some(layout);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn clear_selection(&mut self) {
+        self.scope_layout = None;
         self.multi = false;
         self.checked.clear();
         self.scope = None;
@@ -843,7 +884,8 @@ impl SearchView {
         if self.is_picker() {
             UiLayout::Grid
         } else {
-            ctx.settings.layout_for(self.layout_scope)
+            self.scope_layout
+                .unwrap_or_else(|| ctx.settings.layout_for(self.layout_scope))
         }
     }
 
@@ -1817,9 +1859,6 @@ impl View for SearchView {
         }
     }
     fn refresh(&mut self, ctx: &Ctx) {
-        if !ctx.settings.tags_enabled && self.organization.grouping == GroupMode::Tag {
-            self.organization.grouping = GroupMode::Repository;
-        }
         self.searcher.configure(
             ctx.settings.search.clone(),
             skills::dict::Dictionaries::for_workspace(ctx.ws, &ctx.settings.search.dictionaries),

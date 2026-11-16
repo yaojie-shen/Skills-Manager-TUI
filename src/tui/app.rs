@@ -1,6 +1,9 @@
 //! Application state: owns the snapshot, dispatches messages to the active
 //! view or modal, and applies the `Action`s they return. The read-only contextual
 //! help layer owns input above every surface without replacing its state.
+//! Constructors never enable local view-state I/O. Only the main TUI opts in;
+//! narrow preference changes save locally at dispatch/action boundaries, without
+//! Library mutations, metadata writes or automatic sync scheduling.
 
 use super::event::{Msg, Task, TaskOutput, WriteWork, spawn_sync_status, spawn_task, spawn_write};
 use super::keymap;
@@ -249,6 +252,9 @@ pub struct App {
     pub snap: Snapshot,
     pub settings: RuntimeSettings,
     session_settings: SessionSettings,
+    view_state: Option<super::view_state::Store>,
+    view_state_error_reported: bool,
+    preference_dispatch: bool,
     pub tab: Tab,
     pub search: SearchView,
     pub tags: TagsView,
@@ -430,6 +436,9 @@ impl App {
             toasts: Toasts::new(settings.interaction),
             settings,
             session_settings: SessionSettings::default(),
+            view_state: None,
+            view_state_error_reported: false,
+            preference_dispatch: false,
             tab: Tab::Search,
             search: SearchView::default(),
             tags: TagsView::default(),
@@ -489,6 +498,52 @@ impl App {
             .or_else(|| ws.project.clone())
             .unwrap_or(std::env::current_dir()?);
         skills::ops::targets::discover(ws, &project)
+    }
+
+    pub(crate) fn enable_view_state(&mut self, store: super::view_state::Store) {
+        match store.load() {
+            Ok(preferences) => {
+                self.session_settings
+                    .restore_library_layout(preferences.layout);
+                self.settings
+                    .reload(&self.ws.config, &self.session_settings);
+                let ctx = Ctx {
+                    ws: &self.ws,
+                    snap: &self.snap,
+                    settings: &self.settings,
+                };
+                self.search.restore_preferences(&preferences, &ctx);
+            }
+            Err(error) => self.report_view_state_error(error),
+        }
+        self.view_state = Some(store);
+    }
+
+    fn library_preferences(&self) -> super::view_state::Preferences {
+        self.search
+            .preferences(self.session_settings.library_layout())
+    }
+
+    fn report_view_state_error(&mut self, error: anyhow::Error) {
+        if !self.view_state_error_reported {
+            self.toast(
+                format!("Local view preferences unavailable: {error:#}"),
+                Level::Info,
+            );
+            self.view_state_error_reported = true;
+        }
+    }
+
+    fn save_view_preferences(&mut self, before: super::view_state::Preferences) {
+        let after = self.library_preferences();
+        if before != after
+            && let Some(store) = &self.view_state
+        {
+            match store.save(&after) {
+                Ok(()) => self.view_state_error_reported = false,
+                Err(error) => self.report_view_state_error(error),
+            }
+        }
     }
 
     pub fn should_quit(&self) -> bool {
@@ -574,6 +629,16 @@ impl App {
     // ---- messages ---------------------------------------------------------
 
     pub fn handle(&mut self, msg: Msg) {
+        let before = self.view_state.as_ref().map(|_| self.library_preferences());
+        self.preference_dispatch = true;
+        self.handle_message(msg);
+        self.preference_dispatch = false;
+        if let Some(before) = before {
+            self.save_view_preferences(before);
+        }
+    }
+
+    fn handle_message(&mut self, msg: Msg) {
         if matches!(
             &msg,
             Msg::Key(_) | Msg::Paste(_) | Msg::Mouse(_) | Msg::Resize
@@ -1905,6 +1970,18 @@ impl App {
     }
 
     fn apply_scoped(&mut self, action: Action, scope: MutationScope) {
+        if self.preference_dispatch || self.view_state.is_none() {
+            self.apply_scoped_inner(action, scope);
+            return;
+        }
+        let before = self.library_preferences();
+        self.preference_dispatch = true;
+        self.apply_scoped_inner(action, scope);
+        self.preference_dispatch = false;
+        self.save_view_preferences(before);
+    }
+
+    fn apply_scoped_inner(&mut self, action: Action, scope: MutationScope) {
         if let Action::Deployment(action) = action {
             self.apply_scoped(*action, MutationScope::Deployment);
             return;
@@ -1941,6 +2018,9 @@ impl App {
 
         match action {
             Action::SetLayout { scope, layout } => {
+                if scope == LayoutScope::Library && self.search.set_scoped_layout(layout) {
+                    return;
+                }
                 self.session_settings.set_layout(scope, layout);
                 self.settings
                     .reload(&self.ws.config, &self.session_settings);

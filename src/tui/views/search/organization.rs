@@ -3,6 +3,9 @@
 //! Search hits remain the unique source set. Grouping only projects those hit
 //! indices into display groups, so tag and preset membership may show one skill
 //! more than once without changing result counts or bulk-action semantics.
+//! Serializable preferences retain requested modes; effective fallbacks never
+//! overwrite them. GroupId encodes membership identity, not labels or indices,
+//! so collapsed preferences can outlive temporarily absent result groups.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,8 +16,9 @@ use skills::search::Hit;
 
 use crate::tui::components::skill::display_name;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GroupMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GroupMode {
     Auto,
     None,
     Repository,
@@ -51,8 +55,9 @@ impl GroupMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SortMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SortMode {
     Auto,
     NameAsc,
     NameDesc,
@@ -91,8 +96,9 @@ impl SortMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GroupOrder {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GroupOrder {
     Name,
     Count,
 }
@@ -108,8 +114,11 @@ impl GroupOrder {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum GroupId {
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub(crate) enum GroupId {
     Repository(String),
     Local,
     Tag(String),
