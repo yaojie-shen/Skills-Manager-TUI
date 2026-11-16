@@ -1,6 +1,7 @@
 //! Local query-filter completion from the current inventory and source metadata.
 //! Active suggestions own input. Draw them after all parent content using the
 //! popup surface; higher overlays and the App footer may draw afterwards.
+//! Recomputing the same token preserves candidate identity and scroll position.
 use std::{collections::BTreeSet, ops::Range};
 
 use crate::tui::{
@@ -14,6 +15,9 @@ use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
 pub(crate) struct Completion {
     choices: Vec<String>,
     token: Range<usize>,
+    token_text: String,
+    // Keep the pre-recompute anchor through subsequent candidate filters.
+    previous_selection: Option<(String, usize)>,
     selected: usize,
     offset: usize,
     rect: Rect,
@@ -27,11 +31,20 @@ impl Completion {
     pub fn rect(&self) -> Rect {
         self.rect
     }
+    #[cfg(test)]
+    pub fn selection(&self) -> (Option<&str>, usize, usize) {
+        (
+            self.choices.get(self.selected).map(String::as_str),
+            self.selected,
+            self.offset,
+        )
+    }
     pub fn clear_area(&mut self) {
         self.rect = Rect::default();
     }
     pub fn close(&mut self) {
         self.choices.clear();
+        self.previous_selection = None;
         self.rect = Rect::default();
     }
 
@@ -58,6 +71,17 @@ impl Completion {
     ) {
         let range = token_range(input.value(), input.cursor_byte());
         let token = &input.value()[range.clone()];
+        self.previous_selection =
+            if self.token == range && self.token_text == token && self.active() {
+                self.choices
+                    .get(self.selected)
+                    .cloned()
+                    .map(|choice| (choice, self.selected))
+            } else {
+                self.selected = 0;
+                self.offset = 0;
+                None
+            };
         let values = match token.split_once(':') {
             Some(("repo", _)) => records
                 .iter()
@@ -139,15 +163,15 @@ impl Completion {
                 .retain(|s| !s.starts_with("tag:") && s != "untagged");
         }
         self.token = range;
-        self.selected = 0;
-        self.offset = 0;
+        self.token_text = token.to_owned();
+        self.restore_selection();
         self.rect = Rect::default();
     }
 
     /// Installation candidates have repository and health data, but no tags or deployment yet.
     pub fn update_install(&mut self, input: &Input, ctx: &Ctx) {
         self.update(input, ctx);
-        self.choices.retain(|choice| {
+        self.retain_choices(|choice| {
             choice.starts_with("repo:")
                 || (choice.starts_with("status:")
                     && (choice == "status:"
@@ -158,18 +182,45 @@ impl Completion {
     }
 
     pub fn healthy_only(&mut self) {
-        self.choices.retain(|choice| {
+        self.retain_choices(|choice| {
             !choice.starts_with("status:")
                 || matches!(
                     choice.as_str(),
                     "status:" | "status:local" | "status:repository" | "status:unchecked"
                 )
         });
-        self.selected = self.selected.min(self.choices.len().saturating_sub(1));
+    }
+
+    fn retain_choices(&mut self, keep: impl FnMut(&String) -> bool) {
+        if self.previous_selection.is_none() {
+            self.previous_selection = self
+                .choices
+                .get(self.selected)
+                .cloned()
+                .map(|choice| (choice, self.selected));
+        }
+        self.choices.retain(keep);
+        self.restore_selection();
+    }
+
+    fn restore_selection(&mut self) {
+        let (choice, index) = self
+            .previous_selection
+            .as_ref()
+            .map(|(choice, index)| (Some(choice), *index))
+            .unwrap_or((None, self.selected));
+        self.selected = choice
+            .and_then(|choice| {
+                self.choices
+                    .iter()
+                    .position(|candidate| candidate == choice)
+            })
+            .unwrap_or_else(|| index.min(self.choices.len().saturating_sub(1)));
     }
 
     pub fn move_by(&mut self, delta: i32) {
         if self.active() {
+            self.previous_selection = None;
             self.selected =
                 (self.selected as i32 + delta).clamp(0, self.choices.len() as i32 - 1) as usize;
         }
@@ -356,6 +407,160 @@ fn score(query: &str, value: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recompute_preserves_identity_and_clamps_missing_choices() {
+        let root = skills::ops::DownloadDir::new("completion-identity").unwrap();
+        skills::config::Config {
+            agents: vec![],
+            ..Default::default()
+        }
+        .save(root.path())
+        .unwrap();
+        let mut ws = skills::Workspace::open(root.path()).unwrap();
+        let snap = ws.scan().unwrap();
+        let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
+        let mut popup = Completion::default();
+        let mut input = Input::with_value("tag:");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        for (tags, expected, offset) in [
+            ((0..12).collect::<Vec<_>>(), "tag:t08", 3),
+            ((1..12).collect(), "tag:t08", 3),
+            ((1..7).collect(), "tag:t06", 3),
+            ((1..3).collect(), "tag:t02", 1),
+            ((0..12).collect(), "tag:t02", 1),
+        ] {
+            ws.config.tags = tags
+                .into_iter()
+                .map(|i| skills::config::TagConfig {
+                    name: format!("t{i:02}"),
+                    skills: vec![],
+                    color: None,
+                    description: None,
+                })
+                .collect();
+            let ctx = Ctx {
+                ws: &ws,
+                snap: &snap,
+                settings: &settings,
+            };
+            let first = !popup.active();
+            popup.update(&input, &ctx);
+            if first {
+                popup.move_by(8);
+            }
+            terminal.draw(|f| popup.draw(f, f.area(), &ctx)).unwrap();
+            assert_eq!(popup.choices[popup.selected], expected);
+            assert_eq!(popup.offset, offset);
+        }
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        input.set("tag:t");
+        popup.update(&input, &ctx);
+        assert_eq!((popup.selected, popup.offset), (0, 0));
+        popup.move_by(4);
+        input.set("tag:t tag:t");
+        popup.update(&input, &ctx);
+        assert_eq!((popup.selected, popup.offset), (0, 0));
+        popup.move_by(4);
+        input.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Home,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        popup.update(&input, &ctx);
+        assert_eq!((popup.selected, popup.offset), (0, 0));
+        input.set("tag:absent");
+        popup.update(&input, &ctx);
+        assert!(!popup.active());
+    }
+
+    #[test]
+    fn install_filter_clamps_to_original_index_when_selection_disappears() {
+        let root = skills::ops::DownloadDir::new("completion-install-clamp").unwrap();
+        std::fs::create_dir_all(root.path().join("sample")).unwrap();
+        std::fs::write(
+            root.path().join("sample/SKILL.md"),
+            "---\nname: sample\ndescription: test\n---\nbody",
+        )
+        .unwrap();
+        skills::config::Config {
+            agents: vec![],
+            ..Default::default()
+        }
+        .save(root.path())
+        .unwrap();
+        let ws = skills::Workspace::open(root.path()).unwrap();
+        let mut snap = ws.scan().unwrap();
+        let record = snap.skills[0].clone();
+        let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
+        let input = Input::with_value("status:");
+        let mut popup = Completion::default();
+        use skills::reconcile::SkillStatus;
+        for (statuses, expected) in [
+            (
+                vec![
+                    SkillStatus::Invalid {
+                        reason: "test".into(),
+                    },
+                    SkillStatus::Repository,
+                ],
+                "status:repository",
+            ),
+            (
+                vec![
+                    SkillStatus::Invalid {
+                        reason: "test".into(),
+                    },
+                    SkillStatus::Missing,
+                    SkillStatus::Renamed { to: "other".into() },
+                ],
+                "status:missing",
+            ),
+        ] {
+            snap.skills = statuses
+                .into_iter()
+                .map(|status| {
+                    let mut record = record.clone();
+                    record.status = status;
+                    record
+                })
+                .collect();
+            let ctx = Ctx {
+                ws: &ws,
+                snap: &snap,
+                settings: &settings,
+            };
+            let first = !popup.active();
+            popup.update_install(&input, &ctx);
+            if first {
+                popup.move_by(1);
+            }
+            assert_eq!(popup.selection(), (Some(expected), 1, 0));
+        }
+    }
+
+    #[test]
+    fn healthy_filter_preserves_candidate_identity() {
+        let mut popup = Completion {
+            choices: [
+                "status:invalid",
+                "status:local",
+                "status:modified",
+                "status:repository",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            selected: 3,
+            ..Default::default()
+        };
+        popup.healthy_only();
+        assert_eq!(popup.selection(), (Some("status:repository"), 1, 0));
+    }
 
     #[test]
     fn library_completion_keeps_browsable_unchecked_status() {

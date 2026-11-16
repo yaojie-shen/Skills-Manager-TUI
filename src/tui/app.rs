@@ -2841,13 +2841,14 @@ impl App {
         self.sync_button = Rect::default();
         let (button, button_style) = self.sync_button_label(area.width >= 72);
         let button_width = (width(&button) as u16).min(area.width);
+        let slot_width = width(&button).max(Self::sync_button_slot_width(area.width >= 72));
         if button_width > 0 {
             self.sync_button = Rect::new(area.right() - button_width, area.y, button_width, 1);
         }
         let left_area = Rect::new(
             area.x,
             area.y,
-            area.width.saturating_sub(button_width),
+            area.width.saturating_sub(slot_width as u16),
             area.height,
         );
         if left_area.width < self.settings.layout.narrow_header_width {
@@ -2889,39 +2890,83 @@ impl App {
             x += w + 1;
         }
         let used = (x - area.x) as usize;
-        let right = if self.tasks_running > 0 && !self.sync.syncing() {
-            format!("{} working  ", SPINNER[self.spinner])
-        } else {
-            format!(
-                "{}{}  ",
-                if self.ws.project.is_some() {
-                    "local: "
-                } else {
-                    ""
-                },
-                skills::paths::contract_tilde(&self.snap.root)
-            )
-        };
+        let right = format!(
+            "{}{}  ",
+            if self.ws.project.is_some() {
+                "local: "
+            } else {
+                ""
+            },
+            skills::paths::contract_tilde(&self.snap.root)
+        );
+        let mut spinner_x = left_area.right().checked_sub(3);
         if used + width(&right) < left_area.width as usize {
             let pad = left_area.width as usize - used - width(&right);
+            spinner_x = (area.x + used as u16 + pad as u16).checked_sub(2);
             spans.push(Span::raw(" ".repeat(pad)));
             spans.push(Span::styled(right, th.dim()));
         }
         f.render_widget(Paragraph::new(Line::from(spans)), left_area);
+        if self.tasks_running > 0
+            && !self.sync.syncing()
+            && let Some(x) = spinner_x.filter(|x| *x >= area.x + used as u16)
+        {
+            f.render_widget(
+                Paragraph::new(SPINNER[self.spinner]).style(th.dim()),
+                Rect::new(x, area.y, 1, 1),
+            );
+        }
         f.render_widget(Paragraph::new(button).style(button_style), self.sync_button);
+    }
+
+    const SYNC_BUTTON_LABELS: [(&'static str, &'static str); 7] = [
+        (SPINNER[0], "Syncing…"),
+        (SPINNER[0], "Checking…"),
+        ("×", "× Check failed"),
+        ("○", "○ Set up backup"),
+        ("✓", "✓ Backed up"),
+        ("○", "○ Backup ready"),
+        ("○", "○ Backup"),
+    ];
+
+    fn format_sync_button(compact: &str, text: &str, expanded: bool) -> String {
+        if !expanded {
+            format!("[{compact}]")
+        } else if text.starts_with(compact) {
+            format!("[{text}]")
+        } else {
+            format!("[{compact} {text}]")
+        }
+    }
+
+    const SYNC_BOTH_DIRECTIONS: &str = "↑↓";
+
+    fn sync_button_slot_width(expanded: bool) -> usize {
+        Self::SYNC_BUTTON_LABELS
+            .iter()
+            .map(|(glyph, text)| width(&Self::format_sync_button(glyph, text, expanded)))
+            .chain(std::iter::once(width(&Self::format_sync_button(
+                Self::SYNC_BOTH_DIRECTIONS,
+                "",
+                false,
+            ))))
+            .max()
+            .unwrap()
     }
 
     fn sync_button_label(&self, expanded: bool) -> (String, Style) {
         let th = &self.settings.theme;
+        let [syncing, checking, failed, setup, backed_up, ready, unknown] =
+            Self::SYNC_BUTTON_LABELS;
         let (compact, text, style): (String, String, Style) = if self.sync.syncing() {
-            (SPINNER[self.spinner].into(), "Syncing…".into(), th.accent())
+            (SPINNER[self.spinner].into(), syncing.1.into(), th.accent())
         } else if self.sync.probing() {
-            (SPINNER[self.spinner].into(), "Checking…".into(), th.dim())
+            (SPINNER[self.spinner].into(), checking.1.into(), th.dim())
         } else if self.sync.error.is_some() {
-            ("×".into(), "× Check failed".into(), th.err())
+            (failed.0.into(), failed.1.into(), th.err())
         } else if let Some(status) = &self.sync.status {
             if status.settings.url.is_none() || status.settings.branch.is_none() {
-                ("○".into(), "○ Set up backup".into(), th.warn())
+                (setup.0.into(), setup.1.into(), th.warn())
             } else if !status.changes.is_empty() || status.ahead > 0 || status.behind > 0 {
                 let mut counts = Vec::new();
                 if !status.changes.is_empty() {
@@ -2936,7 +2981,7 @@ impl App {
                 let compact = if !status.changes.is_empty() {
                     "●"
                 } else if status.ahead > 0 && status.behind > 0 {
-                    "↑↓"
+                    Self::SYNC_BOTH_DIRECTIONS
                 } else if status.ahead > 0 {
                     "↑"
                 } else {
@@ -2944,24 +2989,15 @@ impl App {
                 };
                 (compact.into(), counts.join(" · "), th.warn())
             } else if status.remote_checked {
-                ("✓".into(), "✓ Backed up".into(), th.ok())
+                (backed_up.0.into(), backed_up.1.into(), th.ok())
             } else {
-                ("○".into(), "○ Backup ready".into(), th.dim())
+                (ready.0.into(), ready.1.into(), th.dim())
             }
         } else {
-            ("○".into(), "○ Backup".into(), th.dim())
+            (unknown.0.into(), unknown.1.into(), th.dim())
         };
         (
-            if expanded {
-                let text = if text.starts_with(&compact) {
-                    text
-                } else {
-                    format!("{compact} {text}")
-                };
-                format!("[{text}]")
-            } else {
-                format!("[{compact}]")
-            },
+            Self::format_sync_button(&compact, &text, expanded),
             style.add_modifier(Modifier::BOLD),
         )
     }
@@ -8346,6 +8382,151 @@ mod root_sync_tests {
             auto_sync_failure_action(AutoSyncDisposition::WorkingTreeChanged, false, "ignored"),
             Action::Toast(message) if message.contains("recheck the latest state")
         ));
+    }
+
+    fn header_buffer(app: &mut App, width: u16) -> ratatui::buffer::Buffer {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
+        terminal.draw(|f| app.draw_header(f, f.area())).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn header_busy_changes_only_an_existing_padding_cell() {
+        let mut app = app();
+        for local in [false, true] {
+            app.ws.project = local.then(|| "/project".into());
+            for root in ["/library", "/a/very/long/library/path/that/does/not/fit"] {
+                app.snap.root = root.into();
+                for configured in [false, true] {
+                    app.sync = SyncCoordinator::default();
+                    let mut sync_status = status(0, 0, 0, true);
+                    if !configured {
+                        sync_status.settings.url = None;
+                    }
+                    app.sync.set_status(sync_status);
+                    for columns in 40..=200 {
+                        app.tasks_running = 0;
+                        let idle = header_buffer(&mut app, columns);
+                        let row: String = idle.content.iter().map(|c| c.symbol()).collect();
+                        let path = format!("{}{root}  ", if local { "local: " } else { "" });
+                        let left_width =
+                            columns as usize - App::sync_button_slot_width(columns >= 72);
+                        let narrow = left_width < app.settings.layout.narrow_header_width as usize;
+                        let used = app.tab_rects.last().unwrap().0.right() as usize + 1;
+                        let path_shown = !narrow && used + width(&path) < left_width;
+                        assert_eq!(row.contains(&path), path_shown, "width {columns}, {local}");
+                        let spinner_x = if narrow {
+                            None
+                        } else {
+                            let anchor = if path_shown {
+                                left_width - width(&path)
+                            } else {
+                                left_width - 1
+                            };
+                            anchor.checked_sub(2).filter(|x| *x >= used)
+                        };
+                        for (spinner, glyph) in SPINNER.iter().enumerate() {
+                            app.spinner = spinner;
+                            app.tasks_running = 1;
+                            let busy = header_buffer(&mut app, columns);
+                            let busy_row: String =
+                                busy.content.iter().map(|c| c.symbol()).collect();
+                            assert_eq!(busy_row.contains(&path), path_shown, "width {columns}");
+                            let differences: Vec<_> = idle
+                                .content
+                                .iter()
+                                .zip(&busy.content)
+                                .enumerate()
+                                .filter(|(_, (a, b))| a != b)
+                                .collect();
+                            assert_eq!(
+                                differences.len(),
+                                usize::from(spinner_x.is_some()),
+                                "width {columns}, local {local}, root {root}, configured {configured}"
+                            );
+                            if let Some((x, (idle, busy))) = differences.first() {
+                                assert_eq!(Some(*x), spinner_x);
+                                assert_eq!(idle.symbol(), " ");
+                                assert_eq!(busy.symbol(), *glyph);
+                                let mut expected = ratatui::buffer::Cell::default();
+                                expected
+                                    .set_symbol(glyph)
+                                    .set_style(app.settings.theme.dim());
+                                assert_eq!(busy, &&expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn header_sync_states_share_a_stable_slot_and_label_only_click_target() {
+        let mut app = app();
+        app.snap.root = "/library".into();
+        for columns in 60..=200 {
+            let expanded = columns >= 72;
+            let slot = App::sync_button_slot_width(expanded);
+            let mut baseline = None;
+            for state in 0..12 {
+                app.sync = SyncCoordinator::default();
+                match state {
+                    0 => {}
+                    1 => app.sync.set_probing(true),
+                    2 => app.sync.set_syncing(true),
+                    3 => app.sync.set_error(Some("offline".into())),
+                    4 => {
+                        let mut unconfigured = status(0, 0, 0, false);
+                        unconfigured.settings.url = None;
+                        app.sync.set_status(unconfigured);
+                    }
+                    5 => app.sync.set_status(status(0, 0, 0, true)),
+                    6 => app.sync.set_status(status(0, 0, 0, false)),
+                    7 => app.sync.set_status(status(2, 0, 0, true)),
+                    8 => app.sync.set_status(status(0, 1, 0, true)),
+                    9 => app.sync.set_status(status(0, 0, 1, true)),
+                    10 => app.sync.set_status(status(2, 1, 0, true)),
+                    11 => app.sync.set_status(status(0, 1, 1, true)),
+                    _ => unreachable!(),
+                }
+                let (label, _) = app.sync_button_label(expanded);
+                assert!(width(&label) <= slot);
+                let buffer = header_buffer(&mut app, columns);
+                let left = buffer.content[..columns as usize - slot].to_vec();
+                if let Some(baseline) = &baseline {
+                    assert_eq!(&left, baseline, "width {columns}, state {state}");
+                } else {
+                    baseline = Some(left);
+                }
+                assert_eq!(
+                    app.sync_button,
+                    Rect::new(columns - width(&label) as u16, 0, width(&label) as u16, 1)
+                );
+                assert!(
+                    buffer.content[columns as usize - slot..app.sync_button.x as usize]
+                        .iter()
+                        .all(|cell| cell.symbol() == " ")
+                );
+                assert!(header(&mut app, columns).ends_with(&label));
+            }
+            app.sync.set_status(status(2, 123_456, 123_456, true));
+            let (label, _) = app.sync_button_label(expanded);
+            let buffer = header_buffer(&mut app, columns);
+            assert_eq!(app.sync_button.width as usize, width(&label));
+            assert_eq!(app.sync_button.right(), columns);
+            if expanded {
+                assert!(width(&label) > slot);
+                assert!(
+                    buffer.content[app.sync_button.x as usize..]
+                        .iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                        .starts_with(&label)
+                );
+            }
+        }
     }
 
     #[test]

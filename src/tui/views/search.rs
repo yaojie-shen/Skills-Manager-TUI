@@ -1828,9 +1828,12 @@ impl View for SearchView {
         );
         self.searcher.index(&ctx.snap.skills);
         self.run_search(ctx, true);
-        self.search_panel.completion.close();
-        if self.focus == Focus::Input && !self.view_menu.is_open() {
-            self.update_completion(ctx);
+        if self.search_panel.completion.active() {
+            if self.focus == Focus::Input && !self.view_menu.is_open() {
+                self.update_completion(ctx);
+            } else {
+                self.search_panel.completion.close();
+            }
         }
         // Missing fixed members remain selected until the user removes them.
         if self.preset.is_none() {
@@ -2654,6 +2657,71 @@ impl View for SearchView {
 mod tests {
     use super::*;
     use crate::tui::widgets::width;
+
+    #[test]
+    fn refresh_preserves_completion_selection_scroll_and_dismissal() {
+        let root = skills::ops::DownloadDir::new("search-completion-refresh").unwrap();
+        std::fs::create_dir_all(root.path().join("sample")).unwrap();
+        std::fs::write(
+            root.path().join("sample/SKILL.md"),
+            "---\nname: sample\ndescription: test\n---\nbody",
+        )
+        .unwrap();
+        skills::config::Config {
+            agents: vec![],
+            tags: (0..12)
+                .map(|i| skills::config::TagConfig {
+                    name: format!("tag-{i:02}"),
+                    skills: vec!["sample".into()],
+                    color: None,
+                    description: None,
+                })
+                .collect(),
+            ..Default::default()
+        }
+        .save(root.path())
+        .unwrap();
+        let ws = skills::Workspace::open(root.path()).unwrap();
+        let snap = ws.scan().unwrap();
+        let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        let mut view = SearchView::default();
+        view.refresh(&ctx);
+        view.focus = Focus::Input;
+        view.search_panel.input = Input::with_value("tag:");
+        view.update_completion(&ctx);
+        for _ in 0..8 {
+            view.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &ctx);
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| view.draw(f, f.area(), &ctx)).unwrap();
+        let (choice, index, offset) = view.search_panel.completion.selection();
+        let choice = choice.unwrap().to_owned();
+        assert_eq!(index, 8);
+        assert!(offset > 0);
+        let rect = view.search_panel.completion.rect();
+        view.refresh(&ctx);
+        terminal.draw(|f| view.draw(f, f.area(), &ctx)).unwrap();
+        assert_eq!(
+            view.search_panel.completion.selection(),
+            (Some(choice.as_str()), index, offset)
+        );
+        assert_eq!(view.search_panel.completion.rect(), rect);
+        view.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), &ctx);
+        assert_eq!(view.search_panel.completion.selection().1, 0);
+        assert_eq!(view.search_panel.completion.selection().2, 0);
+        view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &ctx);
+        view.refresh(&ctx);
+        assert!(!view.search_panel.completion.active());
+        view.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &ctx);
+        assert!(view.search_panel.completion.active());
+        assert_eq!(view.search_panel.completion.selection().1, 0);
+    }
 
     #[test]
     fn split_preview_keeps_cjk_inside_the_internal_scrollbar_gutter() {

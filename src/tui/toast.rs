@@ -2,12 +2,15 @@
 //!
 //! A fixed status marker identifies each result. A thin line below the message
 //! shrinks with its remaining lifetime; errors stay longer than ordinary results.
-//! Active tasks instead show live details and remain until explicitly finished.
+//! Active tasks instead show live details and remain until explicitly finished,
+//! retaining their largest raw detail width, capped to the available columns.
 
 use super::app::Level;
 use super::settings::InteractionSettings;
 use super::theme::Theme;
-use super::widgets::{SPINNER, fit, width};
+#[cfg(test)]
+use super::widgets::SPINNER;
+use super::widgets::{fit, spinner_frame, width};
 use crate::tui::widgets::OverlayClear as Clear;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -20,6 +23,7 @@ pub struct Toast {
     pub level: Level,
     at: Instant,
     detail: Option<String>,
+    max_detail_width: usize,
 }
 
 impl Toast {
@@ -29,6 +33,7 @@ impl Toast {
             level,
             at: Instant::now(),
             detail: None,
+            max_detail_width: 0,
         }
     }
 
@@ -46,9 +51,7 @@ impl Toast {
 
     fn marker(&self, policy: &InteractionSettings) -> &'static str {
         if self.detail.is_some() {
-            let frame = (self.at.elapsed().as_nanos() / policy.tick_interval.as_nanos().max(1))
-                % SPINNER.len() as u128;
-            return SPINNER[frame as usize];
+            return spinner_frame(self.at.elapsed(), policy.tick_interval);
         }
         match self.level {
             Level::Info => "i",
@@ -87,12 +90,15 @@ impl Toasts {
 
     pub fn start(&mut self, id: u64, text: String) {
         let mut toast = Toast::new(text, Level::Info);
-        toast.detail = Some("Starting…".into());
+        let detail = "Starting…";
+        toast.max_detail_width = width(detail);
+        toast.detail = Some(detail.into());
         self.running.insert(id, toast);
     }
 
     pub fn progress(&mut self, id: u64, detail: String) {
         if let Some(toast) = self.running.get_mut(&id) {
+            toast.max_detail_width = toast.max_detail_width.max(width(&detail));
             toast.detail = Some(detail);
         }
     }
@@ -156,6 +162,7 @@ impl Toasts {
             level: t.level,
             at: t.at,
             detail: t.detail.clone(),
+            max_detail_width: t.max_detail_width,
         });
         // Reserve space for persistent work, then fit newest results from below.
         let mut remaining = budget.saturating_sub(usize::from(active.is_some()) * 2);
@@ -200,7 +207,9 @@ impl Toasts {
                     .map(|line| width(line))
                     .max()
                     .unwrap_or(0)
-                    .max(t.detail.as_ref().map_or(0, |d| width(&fit(d, max_text))))
+                    .max(t.detail.as_ref().map_or(0, |d| {
+                        width(&fit(d, max_text)).max(t.max_detail_width.min(max_text))
+                    }))
                     + 4
             })
             .max()
@@ -301,6 +310,135 @@ fn wrap_message(text: &str, columns: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_toasts(toasts: &Toasts, columns: u16, rows: u16) -> (Rect, String) {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).unwrap();
+        let mut rect = Rect::default();
+        terminal
+            .draw(|f| rect = toasts.draw(f, f.area(), &Theme::default()).unwrap())
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = (rect.y..rect.bottom())
+            .map(|y| {
+                let mut line = String::new();
+                let mut x = rect.x;
+                while x < rect.right() {
+                    let symbol = buffer[(x, y)].symbol();
+                    line.push_str(symbol);
+                    x += width(symbol).max(1) as u16;
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (rect, text)
+    }
+
+    #[test]
+    fn running_toasts_and_their_stack_never_shrink_with_shorter_progress() {
+        for stacked in [false, true] {
+            let mut toasts = Toasts::default();
+            if stacked {
+                toasts.push("Saved", Level::Ok);
+            }
+            toasts.start(1, "Root sync".into());
+            let mut previous_left = 118;
+            for (detail, expected_width) in [
+                ("Starting…", 15),
+                ("Saving root changes…", 26),
+                ("Fetching root updates…", 28),
+                ("Pushing root backup…", 28),
+                ("Done", 28),
+            ] {
+                if detail != "Starting…" {
+                    toasts.progress(1, detail.into());
+                }
+                let (rect, text) = render_toasts(&toasts, 120, 30);
+                assert_eq!((rect.right(), rect.bottom()), (118, 28));
+                assert!(rect.x <= previous_left, "toast shrank at {detail}:\n{text}");
+                assert_eq!(rect.width, expected_width);
+                assert!(text.contains(detail), "missing current detail: {text}");
+                assert_eq!(toasts.running_details(), [format!("Root sync — {detail}")]);
+                assert_eq!(rect.height, if stacked { 6 } else { 4 });
+                if stacked {
+                    assert!(text.contains("Saved"));
+                    assert!(text.contains('━'));
+                }
+                previous_left = rect.x;
+            }
+        }
+    }
+
+    #[test]
+    fn finishing_releases_the_width_for_results_and_the_next_task() {
+        let mut toasts = Toasts::default();
+        toasts.start(1, "Root sync".into());
+        toasts.progress(1, "Fetching root updates…".into());
+        assert_eq!(render_toasts(&toasts, 120, 30).0.width, 28);
+        toasts.finish(1);
+        toasts.push("Saved", Level::Ok);
+        assert_eq!(render_toasts(&toasts, 120, 30).0.width, 11);
+        toasts.start(1, "Next".into());
+        assert_eq!(render_toasts(&toasts, 120, 30).0.width, 15);
+        toasts.progress(1, "OK".into());
+        assert_eq!(render_toasts(&toasts, 120, 30).0.width, 15);
+    }
+
+    #[test]
+    fn progress_records_width_even_between_draws() {
+        let mut toasts = Toasts::default();
+        toasts.start(1, "Root sync".into());
+        toasts.progress(1, "Fetching root updates…".into());
+        toasts.progress(1, "Done".into());
+        let (rect, text) = render_toasts(&toasts, 120, 30);
+        assert_eq!(rect.width, 28);
+        assert!(text.contains("Done"));
+        assert_eq!(toasts.running_details(), ["Root sync — Done"]);
+    }
+
+    #[test]
+    fn remembered_detail_width_caps_raw_cells_at_the_current_size() {
+        let mut toasts = Toasts::default();
+        toasts.start(1, "Task".into());
+        toasts.progress(1, "界".repeat(60));
+        let (rect, text) = render_toasts(&toasts, 26, 30);
+        assert_eq!(rect.width, 20);
+        assert!(text.contains("界界界界界界…"));
+        toasts.progress(1, "abcdefghijklmn".into());
+        assert_eq!(render_toasts(&toasts, 26, 30).0.width, 20);
+        toasts.progress(1, "OK".into());
+        assert_eq!(render_toasts(&toasts, 26, 30).0.width, 20);
+        assert_eq!(render_toasts(&toasts, 120, 30).0.width, 106);
+        assert_eq!(render_toasts(&toasts, 24, 8).0.width, 18);
+        toasts.progress(1, "界".repeat(60));
+        let (narrow, text) = render_toasts(&toasts, 24, 8);
+        assert_eq!(narrow.width, 18);
+        assert!(text.contains("界界界界界…"));
+        toasts.progress(1, "OK".into());
+        assert_eq!(render_toasts(&toasts, 24, 8).0, narrow);
+    }
+
+    #[test]
+    fn concurrent_tasks_keep_independent_detail_widths() {
+        let mut toasts = Toasts::default();
+        toasts.start(1, "First".into());
+        toasts.progress(1, "界".repeat(8));
+        toasts.progress(1, "OK".into());
+        toasts.start(2, "Second".into());
+        toasts.progress(2, "x".repeat(80));
+        let (wide, _) = render_toasts(&toasts, 120, 30);
+        assert_eq!(wide.width, 86);
+        toasts.progress(2, "OK".into());
+        let (shorter, text) = render_toasts(&toasts, 120, 30);
+        assert_eq!(shorter, wide);
+        assert!(text.contains("2 tasks running · Second"));
+        toasts.finish(2);
+        let (remaining, text) = render_toasts(&toasts, 120, 30);
+        assert_eq!(remaining.width, 22);
+        assert!(text.contains("First"));
+        assert!(text.contains("OK"));
+    }
 
     #[test]
     fn errors_wrap_through_the_final_cause_and_keep_active_progress() {

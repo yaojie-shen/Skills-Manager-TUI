@@ -337,6 +337,11 @@ pub fn render_vertical_scrollbar(
 
 pub const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠇"];
 
+pub fn spinner_frame(elapsed: std::time::Duration, tick: std::time::Duration) -> &'static str {
+    let frame = (elapsed.as_nanos() / tick.as_nanos().max(1)) % SPINNER.len() as u128;
+    SPINNER[frame as usize]
+}
+
 // ---- input ----------------------------------------------------------------
 
 /// Single-line text input with a grapheme cursor and horizontal scrolling.

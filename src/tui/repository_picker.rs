@@ -127,7 +127,9 @@ impl RepositoryPicker {
         );
         self.configured_search = Some(ctx.settings.search.clone());
         self.refilter();
-        self.update_completion(ctx);
+        if self.search_panel.completion.active() {
+            self.update_completion(ctx);
+        }
     }
 
     pub fn accepts_file_browser(&self, output: &super::views::file_browser::Output) -> bool {
@@ -986,6 +988,68 @@ mod tests {
     use crossterm::event::KeyModifiers;
     use ratatui::{Terminal, backend::TestBackend};
     use skills::{Workspace, config::Config, repository::Repository};
+
+    #[test]
+    fn refresh_preserves_completion_selection_and_dismissal() {
+        let temp = skills::ops::DownloadDir::new("picker-completion-refresh").unwrap();
+        Config {
+            agents: vec![],
+            ..Default::default()
+        }
+        .save(temp.path())
+        .unwrap();
+        let ws = Workspace::open(temp.path()).unwrap();
+        let snap = ws.scan().unwrap();
+        let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        let mut picker = RepositoryPicker::new(
+            FetchedRepository {
+                repository: Repository {
+                    name: None,
+                    kind: SourceKind::Git,
+                    alias: "sample".into(),
+                    url: "https://example.test/sample.git".into(),
+                    branch: "main".into(),
+                },
+                revision: "test".into(),
+                workdir: temp.path().join("download"),
+                choices: vec!["reader".into(), "broken".into()],
+                invalid: BTreeMap::from([("broken".into(), "invalid document".into())]),
+            },
+            &ctx,
+        );
+        picker.configure(&ctx);
+        picker.focus = 1;
+        picker.search_panel.input = Input::with_value("status:");
+        picker.update_completion(&ctx);
+        picker.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &ctx);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| picker.draw(f, f.area(), &ctx)).unwrap();
+        let (choice, index, offset) = picker.search_panel.completion.selection();
+        let choice = choice.unwrap().to_owned();
+        assert_eq!(index, 1);
+        let rect = picker.search_panel.completion.rect();
+        picker.refresh(&ctx);
+        terminal.draw(|f| picker.draw(f, f.area(), &ctx)).unwrap();
+        assert_eq!(
+            picker.search_panel.completion.selection(),
+            (Some(choice.as_str()), index, offset)
+        );
+        assert_eq!(picker.search_panel.completion.rect(), rect);
+        picker.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &ctx);
+        assert_eq!(picker.search_panel.completion.selection().1, 0);
+        assert_eq!(picker.search_panel.completion.selection().2, 0);
+        picker.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &ctx);
+        picker.refresh(&ctx);
+        assert!(!picker.search_panel.completion.active());
+        picker.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &ctx);
+        assert!(picker.search_panel.completion.active());
+        assert_eq!(picker.search_panel.completion.selection().1, 0);
+    }
 
     #[test]
     fn completion_dims_nested_chooser_after_all_parent_fields() {

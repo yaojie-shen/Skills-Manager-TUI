@@ -4,6 +4,7 @@
 //! changes managed links; agent-owned directories require an explicit adopt,
 //! relink or conflict-resolution action with its own validation. The skills panel
 //! groups and sorts by its own preferences, with agent-owned groups pinned last.
+//! Refresh keeps the last counts and box sizes, with top-border spinners while recounting.
 
 use super::matrix::Matrix;
 use super::preview::Overlay;
@@ -17,7 +18,7 @@ use crate::tui::components::{
 };
 use crate::tui::modal::Modal;
 use crate::tui::settings::LayoutScope;
-use crate::tui::widgets::{blit_clipped, fit, render_vertical_scrollbar, width};
+use crate::tui::widgets::{blit_clipped, fit, render_vertical_scrollbar, spinner_frame, width};
 use anyhow::Context;
 use crossterm::event::KeyModifiers;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -108,6 +109,8 @@ pub struct AgentsView {
     destination_offset: usize,
     agent_directories: std::collections::BTreeMap<String, Vec<std::path::PathBuf>>,
     scope_counts: std::collections::BTreeMap<std::path::PathBuf, ScopeInventory>,
+    scope_count_started: Option<std::time::Instant>,
+    scope_count_hold: std::collections::BTreeSet<std::path::PathBuf>,
     scope_count_rx: Option<std::sync::mpsc::Receiver<(std::path::PathBuf, ScopeInventory)>>,
     destination_rects: Vec<(Rect, usize)>,
     agent_offset: usize,
@@ -151,6 +154,7 @@ pub struct AgentsView {
 
 #[derive(Default)]
 struct ScopeInventory {
+    pending: bool,
     label: String,
     // Entry directory name -> frontmatter name and description. Never borrow
     // a central skill's metadata for a different agent-owned copy.
@@ -288,12 +292,18 @@ impl AgentsView {
             .iter()
             .filter_map(|s| s.directory.as_ref())
             .chain(self.agent_directories.values().flatten())
-            .filter(|p| !self.scope_counts.contains_key(*p))
+            .filter(|p| {
+                self.scope_counts
+                    .get(*p)
+                    .is_none_or(|inventory| inventory.pending)
+            })
             .cloned()
             .collect();
         if paths.is_empty() {
             return;
         }
+        self.scope_count_started
+            .get_or_insert_with(std::time::Instant::now);
         let (tx, rx) = std::sync::mpsc::channel();
         self.scope_count_rx = Some(rx);
         std::thread::spawn(move || {
@@ -304,6 +314,13 @@ impl AgentsView {
                 }
             }
         });
+    }
+
+    fn scope_count_refreshing(&self, path: &std::path::Path, hold: bool) -> bool {
+        self.scope_counts
+            .get(path)
+            .is_none_or(|inventory| inventory.pending)
+            || (hold && self.scope_count_hold.contains(path))
     }
 
     fn scope_count(&self, scope: &skills::ops::targets::Scope) -> &str {
@@ -750,9 +767,12 @@ impl AgentsView {
             vec![]
         };
         self.rebuild_current(ctx);
-        self.search_panel.completion.close();
-        if self.filter_editing && !self.view_menu.is_open() {
-            self.update_search_completion(ctx);
+        if self.search_panel.completion.active() {
+            if self.filter_editing {
+                self.update_search_completion(ctx);
+            } else {
+                self.search_panel.completion.close();
+            }
         }
     }
 
@@ -1164,6 +1184,13 @@ impl AgentsView {
     fn draw_current(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
         self.update_scope_counts();
         let th = &ctx.settings.theme;
+        let elapsed = self
+            .scope_count_started
+            .map(|start| start.elapsed())
+            .unwrap_or_default();
+        let tick = ctx.settings.interaction.tick_interval;
+        let hold = elapsed < tick.saturating_mul(4);
+        let spinner = spinner_frame(elapsed, tick);
         let scoped = !self.destinations.is_empty();
         let compact = area.height < 30;
         let groups = Layout::default()
@@ -1249,7 +1276,7 @@ impl AgentsView {
                 (if compact {
                     width(a.display_name()) + 4
                 } else {
-                    (width(a.display_name()).max(width(&sub)) + 4).max(14)
+                    (width(a.display_name()) + 6).max(width(&sub) + 4).max(14)
                 }) + 1
             })
             .collect();
@@ -1259,11 +1286,12 @@ impl AgentsView {
             &mut self.agent_offset,
             rows[0].width.saturating_sub(2) as usize,
         );
-        for a in ctx
+        for (index, a) in ctx
             .ws
             .config
             .agents
             .iter()
+            .enumerate()
             .skip(visible.start)
             .take(visible.len())
         {
@@ -1287,11 +1315,7 @@ impl AgentsView {
             };
             let sub = self.agent_skill_count(&a.key).unwrap_or(sub);
             let name = a.display_name().to_string();
-            let w = (if compact {
-                width(&name) + 4
-            } else {
-                (width(&name).max(width(&sub)) + 4).max(14)
-            }) as u16;
+            let w = (widths[index] - 1) as u16;
             if x + w > rows[0].right() {
                 break;
             }
@@ -1332,6 +1356,19 @@ impl AgentsView {
                 vertical: 0,
             });
             f.render_widget(block, rect);
+            if self
+                .agent_directories
+                .get(&a.key)
+                .is_some_and(|directories| {
+                    directories
+                        .iter()
+                        .any(|path| self.scope_count_refreshing(path, hold))
+                })
+            {
+                f.buffer_mut()[(rect.right() - 2, rect.y)]
+                    .set_symbol(spinner)
+                    .set_style(border);
+            }
             f.render_widget(Paragraph::new(sub).style(th.skill_count()), inner);
             self.scope_rects.push((rect, a.key.clone()));
             x += w + 1;
@@ -1399,23 +1436,33 @@ impl AgentsView {
                     continue;
                 }
                 let prefix = format!(" {icon}{tier}");
-                let kind = fit(&kind, (w as usize).saturating_sub(width(&prefix) + 6));
+                let kind = fit(&kind, (w as usize).saturating_sub(width(&prefix) + 8));
                 let title = Line::styled(format!("{prefix} · {kind} "), title_style);
+                let border = if on {
+                    th.accent()
+                } else if subdued {
+                    muted
+                } else {
+                    Style::default().fg(th.placeholder)
+                };
                 let block = ratatui::widgets::Block::bordered()
                     .border_type(ratatui::widgets::BorderType::Rounded)
-                    .border_style(if on {
-                        th.accent()
-                    } else if subdued {
-                        muted
-                    } else {
-                        Style::default().fg(th.placeholder)
-                    })
+                    .border_style(border)
                     .title(title);
                 let inner = block.inner(rect).inner(ratatui::layout::Margin {
                     horizontal: 1,
                     vertical: 0,
                 });
                 block.render(rect, &mut buffer);
+                if scope
+                    .directory
+                    .as_ref()
+                    .is_some_and(|path| self.scope_count_refreshing(path, hold))
+                {
+                    buffer[(rect.right() - 2, rect.y)]
+                        .set_symbol(spinner)
+                        .set_style(border);
+                }
                 let count = fit(self.scope_count(scope), inner.width as usize);
                 let count_width = width(&count) as u16;
                 let path_width = inner.width.saturating_sub(count_width + 2);
@@ -2221,7 +2268,11 @@ impl View for AgentsView {
         self.enter_current();
     }
     fn refresh(&mut self, ctx: &Ctx) {
-        self.scope_counts.clear();
+        self.scope_count_hold = self.scope_counts.keys().cloned().collect();
+        for inventory in self.scope_counts.values_mut() {
+            inventory.pending = true;
+        }
+        self.scope_count_started = Some(std::time::Instant::now());
         self.scope_count_rx = None;
         self.scope_cache.clear();
         self.content_searcher.borrow_mut().configure(
@@ -2230,6 +2281,7 @@ impl View for AgentsView {
         );
         self.content_searcher.borrow_mut().index(&ctx.snap.skills);
         self.refresh_scope(ctx);
+        self.update_scope_counts();
     }
     fn handle_key(&mut self, k: KeyEvent, ctx: &Ctx) -> Vec<Action> {
         if self.view_menu.is_open() || k.code == KeyCode::F(2) {
@@ -3084,6 +3136,58 @@ mod deployment_scope_tests {
         )
         .unwrap();
         (tmp, ws)
+    }
+
+    #[test]
+    fn refresh_preserves_completion_selection_scroll_and_dismissal() {
+        let (_tmp, mut ws) = selection_fixture(&["sample"], &["sample"]);
+        ws.config.tags = (0..12)
+            .map(|i| skills::config::TagConfig {
+                name: format!("tag-{i:02}"),
+                skills: vec!["sample".into()],
+                color: None,
+                description: None,
+            })
+            .collect();
+        let snap = ws.scan().unwrap();
+        let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        let mut view = AgentsView::default();
+        view.refresh(&ctx);
+        view.focus_skill_search();
+        view.search_panel.input = crate::tui::widgets::Input::with_value("tag:");
+        view.update_search_completion(&ctx);
+        for _ in 0..8 {
+            view.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &ctx);
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| view.draw(f, f.area(), &ctx)).unwrap();
+        let (choice, index, offset) = view.search_panel.completion.selection();
+        let choice = choice.unwrap().to_owned();
+        assert_eq!(index, 8);
+        assert!(offset > 0);
+        let rect = view.search_panel.completion.rect();
+        view.refresh(&ctx);
+        terminal.draw(|f| view.draw(f, f.area(), &ctx)).unwrap();
+        assert_eq!(
+            view.search_panel.completion.selection(),
+            (Some(choice.as_str()), index, offset)
+        );
+        assert_eq!(view.search_panel.completion.rect(), rect);
+        view.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), &ctx);
+        assert_eq!(view.search_panel.completion.selection().1, 0);
+        assert_eq!(view.search_panel.completion.selection().2, 0);
+        view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &ctx);
+        view.refresh(&ctx);
+        assert!(!view.search_panel.completion.active());
+        view.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &ctx);
+        assert!(view.search_panel.completion.active());
+        assert_eq!(view.search_panel.completion.selection().1, 0);
     }
 
     #[test]
@@ -4114,5 +4218,347 @@ mod deployment_scope_tests {
         );
         assert!(root.join("sample/SKILL.md").exists());
         std::fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod recount_tests {
+    use super::*;
+    use crate::tui::settings::RuntimeSettings;
+    use crate::tui::widgets::SPINNER;
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+    use skills::{Workspace, config::AgentConfig};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    struct Fixture {
+        _tmp: skills::ops::DownloadDir,
+        ws: Workspace,
+        snap: skills::reconcile::Snapshot,
+        settings: RuntimeSettings,
+        project: PathBuf,
+        global: PathBuf,
+    }
+
+    fn skill(path: &Path, name: &str) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name} description\n---\nbody"),
+        )
+        .unwrap();
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let tmp = skills::ops::DownloadDir::new("stable-recount").unwrap();
+            let root = tmp.path().join("root");
+            let project = tmp.path().join("project");
+            let global = tmp.path().join(".claude/skills");
+            let codex = tmp.path().join(".codex/skills");
+            skill(&root.join("sample"), "sample");
+            skill(&global.join("owned"), "agent-owned");
+            std::fs::create_dir_all(&codex).unwrap();
+            std::fs::create_dir_all(project.join(".claude/skills")).unwrap();
+            for target in [&global, &codex, &project.join(".claude/skills")] {
+                std::os::unix::fs::symlink(root.join("sample"), target.join("sample")).unwrap();
+            }
+            let mut ws = Workspace::open(&root).unwrap();
+            ws.config.agents = vec![
+                AgentConfig {
+                    key: "claude".into(),
+                    name: "Claude Code".into(),
+                    skills_dir: global.display().to_string(),
+                },
+                AgentConfig {
+                    key: "codex".into(),
+                    name: "Codex".into(),
+                    skills_dir: codex.display().to_string(),
+                },
+            ];
+            let snap = ws.scan().unwrap();
+            let mut settings = RuntimeSettings::new(&ws.config);
+            settings.interaction.tick_interval = Duration::from_millis(100);
+            Self {
+                _tmp: tmp,
+                ws,
+                snap,
+                settings,
+                project,
+                global,
+            }
+        }
+
+        fn ctx(&self) -> Ctx<'_> {
+            Ctx {
+                ws: &self.ws,
+                snap: &self.snap,
+                settings: &self.settings,
+            }
+        }
+
+        fn view(&self) -> AgentsView {
+            let mut view = AgentsView::default();
+            view.discover(&self.project).unwrap();
+            view.refresh(&self.ctx());
+            view
+        }
+    }
+
+    fn draw(view: &mut AgentsView, ctx: &Ctx, w: u16, h: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| view.draw(f, f.area(), ctx)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn text(buffer: &Buffer) -> String {
+        buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    /// Draw while recount results are held back, so pending boxes show their
+    /// spinner however long the scheduler pauses before the draw.
+    fn draw_held(view: &mut AgentsView, ctx: &Ctx, w: u16, h: u16) -> Buffer {
+        let rx = view.scope_count_rx.take();
+        let (_tx, blocked) = std::sync::mpsc::channel();
+        view.scope_count_rx = Some(blocked);
+        let buffer = draw(view, ctx, w, h);
+        view.scope_count_rx = rx;
+        buffer
+    }
+
+    fn steady(view: &mut AgentsView, ctx: &Ctx, w: u16, h: u16) -> Buffer {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let buffer = draw(view, ctx, w, h);
+            if view.scope_count_rx.is_none()
+                && !text(&buffer).contains("Counting…")
+                && !buffer
+                    .content
+                    .iter()
+                    .any(|cell| SPINNER.contains(&cell.symbol()))
+            {
+                return buffer;
+            }
+            assert!(Instant::now() < deadline, "recount did not settle");
+            std::thread::yield_now();
+        }
+    }
+
+    fn assert_only_spinners(before: &Buffer, during: &Buffer, view: &AgentsView) -> usize {
+        let mut changed = 0;
+        for y in before.area.y..before.area.bottom() {
+            for x in before.area.x..before.area.right() {
+                let old = &before[(x, y)];
+                let new = &during[(x, y)];
+                if old == new {
+                    continue;
+                }
+                assert!(
+                    SPINNER.contains(&new.symbol()),
+                    "unexpected difference at ({x}, {y}): {old:?} -> {new:?}"
+                );
+                assert_eq!(old.symbol(), "─", "spinner must replace border only");
+                assert_eq!(old.style(), new.style());
+                assert!(
+                    view.scope_rects
+                        .iter()
+                        .map(|(rect, _)| rect)
+                        .chain(view.destination_rects.iter().map(|(rect, _)| rect))
+                        .any(|rect| y == rect.y && x == rect.right() - 2 && rect.width >= 14)
+                );
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    #[test]
+    fn refresh_preserves_entire_frame_and_hit_rects_except_border_spinners() {
+        let fixture = Fixture::new();
+        let ctx = fixture.ctx();
+        let mut view = fixture.view();
+        let before = steady(&mut view, &ctx, 120, 40);
+        assert!(text(&before).contains("agent-owned description"));
+        let agent_rects = view.scope_rects.clone();
+        let scope_rects = view.destination_rects.clone();
+        view.refresh(&ctx);
+        assert!(
+            view.scope_count_rx.is_some(),
+            "refresh starts the worker before drawing"
+        );
+        let during = draw_held(&mut view, &ctx, 120, 40);
+        assert!(assert_only_spinners(&before, &during, &view) > 0);
+        assert_eq!(view.scope_rects, agent_rects);
+        assert_eq!(view.destination_rects, scope_rects);
+        let after = steady(&mut view, &ctx, 120, 40);
+        assert_eq!(before, after);
+        assert_eq!(view.scope_rects, agent_rects);
+        assert_eq!(view.destination_rects, scope_rects);
+    }
+
+    #[test]
+    fn refresh_keeps_old_count_until_new_inventory_arrives() {
+        let fixture = Fixture::new();
+        let ctx = fixture.ctx();
+        let mut view = fixture.view();
+        steady(&mut view, &ctx, 120, 40);
+        skill(&fixture.global.join("added"), "added");
+        view.refresh(&ctx);
+        assert_eq!(view.scope_counts[&fixture.global].label, "2 skills");
+        assert!(view.scope_counts[&fixture.global].pending);
+        // Keep results queued until the UI has rendered the pending inventory.
+        let rx = view.scope_count_rx.take();
+        let (tx, blocked) = std::sync::mpsc::channel();
+        view.scope_count_rx = Some(blocked);
+        let during = draw(&mut view, &ctx, 120, 40);
+        assert!(text(&during).contains("3 skills total"));
+        assert!(!text(&during).contains("4 skills total"));
+        assert!(
+            during
+                .content
+                .iter()
+                .any(|cell| SPINNER.contains(&cell.symbol()))
+        );
+        drop(tx);
+        view.scope_count_rx = rx;
+        let after = steady(&mut view, &ctx, 120, 40);
+        assert_eq!(view.scope_counts[&fixture.global].label, "3 skills");
+        assert!(text(&after).contains("4 skills total"));
+    }
+
+    #[test]
+    fn first_counts_show_placeholders_and_muted_scopes_stay_muted_on_refresh() {
+        let fixture = Fixture::new();
+        let ctx = fixture.ctx();
+        let mut view = fixture.view();
+        let rx = view.scope_count_rx.take();
+        let (tx, blocked) = std::sync::mpsc::channel();
+        view.scope_count_rx = Some(blocked);
+        let first = draw(&mut view, &ctx, 160, 40);
+        assert!(text(&first).contains("Counting…"));
+        assert!(
+            first
+                .content
+                .iter()
+                .any(|cell| SPINNER.contains(&cell.symbol()))
+        );
+        drop(tx);
+        view.scope_count_rx = rx;
+        for empty in [false, true] {
+            if empty {
+                std::fs::remove_file(fixture.project.join(".claude/skills/sample")).unwrap();
+                view.refresh(&ctx);
+            }
+            let before = steady(&mut view, &ctx, 160, 40);
+            let label = if empty { "0 skills" } else { "Not created" };
+            assert!(
+                view.destination_rects
+                    .iter()
+                    .any(|(_, i)| *i != view.destination
+                        && view.scope_count(&view.destinations[*i]) == label)
+            );
+            view.refresh(&ctx);
+            let during = draw_held(&mut view, &ctx, 160, 40);
+            assert!(assert_only_spinners(&before, &during, &view) > 0);
+            assert_eq!(before, steady(&mut view, &ctx, 160, 40));
+        }
+    }
+
+    #[test]
+    fn long_titles_and_scrolled_scopes_leave_spinner_cells_on_border() {
+        let mut fixture = Fixture::new();
+        fixture.ws.config.agents[0].name = "A very long agent display name".into();
+        let ctx = fixture.ctx();
+        let mut view = fixture.view();
+        for scope in &mut view.destinations {
+            scope.links.push((
+                fixture.project.join(".a-very-long-linked-kind/skills"),
+                fixture.global.clone(),
+            ));
+        }
+        for w in [18, 60, 100, 160] {
+            for destination in 0..view.destinations.len() {
+                view.destination = destination;
+                let before = steady(&mut view, &ctx, w, 40);
+                let rects = (view.scope_rects.clone(), view.destination_rects.clone());
+                for inventory in view.scope_counts.values_mut() {
+                    inventory.pending = true;
+                }
+                let during = draw_held(&mut view, &ctx, w, 40);
+                for inventory in view.scope_counts.values_mut() {
+                    inventory.pending = false;
+                }
+                let changed = assert_only_spinners(&before, &during, &view);
+                if w >= 60 {
+                    assert!(changed > 0);
+                }
+                assert_eq!(
+                    rects,
+                    (view.scope_rects.clone(), view.destination_rects.clone())
+                );
+                for (rect, _) in &view.destination_rects {
+                    if rect.width < 32 {
+                        assert!(
+                            !(rect.x..rect.right())
+                                .any(|x| SPINNER.contains(&during[(x, rect.y)].symbol()))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completed_recount_spins_for_four_ticks_then_stops() {
+        let tick = Duration::from_secs(10);
+        let mut fixture = Fixture::new();
+        fixture.settings.interaction.tick_interval = tick;
+        let ctx = fixture.ctx();
+        let mut view = fixture.view();
+        view.scope_count_started = Some(Instant::now() - tick * 4);
+        steady(&mut view, &ctx, 120, 40);
+        view.refresh(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.scope_count_rx.is_some() {
+            view.update_scope_counts();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(
+            view.scope_counts
+                .values()
+                .all(|inventory| !inventory.pending)
+        );
+        for (frame_index, expected) in SPINNER.iter().enumerate().take(4) {
+            view.scope_count_started = Some(Instant::now() - tick * frame_index as u32);
+            let frame = draw(&mut view, &ctx, 120, 40);
+            let rect = view.scope_rects[0].0;
+            assert_eq!(frame[(rect.right() - 2, rect.y)].symbol(), *expected);
+        }
+        view.scope_count_started = Some(Instant::now() - tick * 4);
+        let frame = draw(&mut view, &ctx, 120, 40);
+        assert!(
+            !frame
+                .content
+                .iter()
+                .any(|cell| SPINNER.contains(&cell.symbol()))
+        );
+    }
+
+    #[test]
+    fn compact_refresh_draws_no_spinner() {
+        let fixture = Fixture::new();
+        let ctx = fixture.ctx();
+        let mut view = fixture.view();
+        let before = steady(&mut view, &ctx, 120, 24);
+        view.refresh(&ctx);
+        let during = draw(&mut view, &ctx, 120, 24);
+        assert!(
+            !during
+                .content
+                .iter()
+                .any(|cell| SPINNER.contains(&cell.symbol()))
+        );
+        assert_eq!(before, during);
     }
 }
