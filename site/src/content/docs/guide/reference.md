@@ -74,6 +74,7 @@ Keyboard hints appear only in the bottom bar and follow the focused page, panel,
 | --- | --- |
 | `:` | Open the command palette outside text inputs |
 | `a` / right-click | Open actions for the selected item |
+| `!` in skill Actions | Open an embedded terminal in the Library skill directory |
 | `?` / `Ctrl+G` | Open help; `?` types text while editing |
 | `F1` | Show complete help for the current focus, including inside dialogs; press again to close |
 | `Tab` / `Shift+Tab` | Move to the next or previous page after closing edit dialogs |
@@ -88,3 +89,7 @@ Keyboard hints appear only in the bottom bar and follow the focused page, panel,
 | `u` / `U` | Check or update upstream content |
 
 The command palette filters as you type. Arrow keys select a command; Enter runs it; Esc closes it. A single left click runs an enabled command in Actions or Commands. In the settings-only Library View menu, use `←`/`→` to switch categories, `Tab` to advance, or `Shift+Tab` to go back. `↑`/`↓`, `j`/`k`, clicks, and the scroll wheel apply settings immediately without closing the menu. `Enter`, `Esc`, or `F2` closes it and keeps applied changes. Collapse-all and expand-all remain in the results-frame border and on `Ctrl+←` / `Ctrl+→`. View-menu shortcuts appear only in the screen footer. Tag-picker changes apply immediately, while staged membership selectors require Apply. Closing a tag picker does not undo changes already written. A left, right, or middle button press outside a popup closes only the top overlay and consumes the event; scrolling outside is ignored. Completion popovers close before their parent dialog. Busy staged operations remain open while writing. Clicking Help or message content keeps it open; press outside or use its keyboard close shortcut. In backup settings, an outside press closes the whole dialog, while Esc returns to the previous step. The single-line bottom bar combines the focused control’s description or disabled reason with its shortcuts. Long messages are shortened to fit. Click the message area or press `F1` to read the full description and shortcuts in a scrollable notification, including while editing or inside another popup. Press `F1`, `Esc`, or `Enter` to close it and return to the previous focus. Keyboard and mouse focus share the same help.
+
+### Terminal popup
+
+Ctrl-\ opens the close prompt: plain `y` closes, `n` / Esc keeps the shell, and Ctrl-\ again sends the literal key. Shift+PageUp / Shift+PageDown scroll history. See [Open terminal](../library/#open-a-terminal-in-a-skill) for shell selection and behavior.

@@ -1,6 +1,8 @@
 //! Application state: owns the snapshot, dispatches messages to the active
 //! view or modal, and applies the `Action`s they return. The read-only contextual
-//! help layer owns input above every surface without replacing its state.
+//! help layer owns input above ordinary surfaces; the terminal popup takes all
+//! input first. Terminal close defers its fresh scan until existing writes/tasks
+//! finish, so it cannot publish a mid-write inventory or clear their read cache.
 //! Constructors never enable local view-state I/O. Only the main TUI opts in;
 //! narrow preference changes save locally at dispatch/action boundaries, without
 //! Library mutations, metadata writes or automatic sync scheduling.
@@ -57,6 +59,14 @@ mod verification_tests;
 #[cfg(test)]
 #[path = "library_view_tests.rs"]
 mod library_view_tests;
+
+#[cfg(test)]
+#[path = "terminal_acceptance_tests.rs"]
+mod terminal_acceptance_tests;
+
+#[cfg(test)]
+#[path = "terminal_app_tests.rs"]
+mod terminal_app_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppFocus {
@@ -154,6 +164,8 @@ pub enum Action {
     },
     /// Open the note of a skill in $EDITOR.
     EditNote(String),
+    /// Open one read-only Library selection in an embedded PTY.
+    OpenTerminal(String),
     /// Apply planned link actions immediately (used for small toggles).
     ApplyLinks {
         title: String,
@@ -293,6 +305,10 @@ pub struct App {
     root_stamp: Option<skills::reconcile::watch::Stamp>,
     tx: Sender<Msg>,
     external: Option<External>,
+    pub(crate) terminal_shell: Option<std::ffi::OsString>,
+    terminal: Option<super::terminal::Terminal>,
+    terminal_refresh_pending: bool,
+    terminal_area: Rect,
     focus: AppFocus,
     quit: bool,
     quit_prompt: Option<QuitPrompt>,
@@ -476,6 +492,10 @@ impl App {
             root_stamp,
             tx,
             external: None,
+            terminal_shell: None,
+            terminal: None,
+            terminal_refresh_pending: false,
+            terminal_area: Rect::default(),
             focus: AppFocus::Page,
             quit: false,
             quit_prompt: None,
@@ -592,6 +612,10 @@ impl App {
 
     // ---- external ---------------------------------------------------------
 
+    pub fn has_external(&self) -> bool {
+        self.external.is_some()
+    }
+
     pub fn take_external(&mut self) -> Option<External> {
         self.external.take()
     }
@@ -645,8 +669,14 @@ impl App {
         ) {
             self.last_user_activity = Instant::now();
         }
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.session.flush();
+        }
+        let service_terminal = !matches!(&msg, Msg::TerminalOutput(id)
+            if !self.terminal.as_ref().is_some_and(|terminal| terminal.session.id == *id));
         let background = matches!(&msg, Msg::Task(..));
         let actions = match msg {
+            Msg::TerminalOutput(_) => Vec::new(),
             Msg::Tick => {
                 self.spinner = (self.spinner + 1) % SPINNER.len();
                 self.toasts.expire();
@@ -774,6 +804,12 @@ impl App {
         if queued {
             self.toast("task ready — waiting for the current dialog", Level::Info);
         }
+        // Handle input before detecting exit: a final Ctrl-C must never escape
+        // a just-exited popup and become the application's global quit command.
+        if service_terminal {
+            self.service_terminal();
+        }
+        self.finish_terminal_refresh();
         // Drain only after the whole event, so CloseModal + OpenModal transitions
         // and failed input submissions cannot expose a queued dialog in between.
         while !self.quit && !self.task_ui_blocked() {
@@ -794,7 +830,9 @@ impl App {
             && !self.batch_running
             && !self.library_edit_active()
             && !self.manual_sync_review_active()
-            && self.external.is_none();
+            && self.external.is_none()
+            && self.terminal.is_none()
+            && !self.terminal_refresh_pending;
         if let Some(request) = self.sync.take_auto_sync(safe) {
             self.spawn(Task::AutoSync(request.expected));
         }
@@ -840,7 +878,8 @@ impl App {
     }
 
     fn task_ui_blocked(&self) -> bool {
-        self.context_help.is_some()
+        self.terminal.is_some()
+            || self.context_help.is_some()
             || self.quit_prompt.is_some()
             || self.modal.is_some()
             || self.context_menu.is_some()
@@ -1421,6 +1460,10 @@ impl App {
     }
 
     fn on_paste(&mut self, text: &str) -> Vec<Action> {
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.on_paste(text);
+            return vec![];
+        }
         if self.context_help.is_some() || self.context_menu.is_some() {
             return vec![];
         }
@@ -1462,6 +1505,12 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) -> Vec<Action> {
+        if let Some(terminal) = self.terminal.as_mut() {
+            if terminal.on_key(k) {
+                self.close_terminal("Terminal closed; refreshing Library".into());
+            }
+            return vec![];
+        }
         if k.code == KeyCode::F(1) && k.modifiers.is_empty() {
             self.toggle_context_help();
             return vec![];
@@ -1847,6 +1896,10 @@ impl App {
     }
 
     fn on_mouse(&mut self, m: MouseEvent) -> Vec<Action> {
+        if let Some(terminal) = self.terminal.as_mut() {
+            terminal.on_mouse(m);
+            return vec![];
+        }
         if let Some(help) = self.context_help.as_mut() {
             if help.mouse(m, self.settings.interaction.wheel_rows) {
                 self.context_help = None;
@@ -2144,6 +2197,7 @@ impl App {
                     self.search.focus_input();
                 }
             }
+            Action::OpenTerminal(skill) => self.open_terminal(skill),
             Action::EditNote(skill) => {
                 let initial = self
                     .snap
@@ -2511,6 +2565,95 @@ impl App {
         spawn_task(self.ws.clone(), task, id, self.tx.clone());
     }
 
+    fn open_terminal(&mut self, key: String) {
+        if self.terminal.is_some() {
+            return;
+        }
+        let program = super::terminal::shell(self.terminal_shell.as_deref()).to_os_string();
+        let result = super::terminal::skill_directory(&self.ws, &key).and_then(|cwd| {
+            super::terminal::Terminal::open(&program, key, cwd, self.terminal_area, self.tx.clone())
+        });
+        match result {
+            Ok(terminal) => {
+                self.context_help = None;
+                self.context_menu = None;
+                self.command_palette = None;
+                self.terminal = Some(terminal);
+            }
+            Err(error) => self.toast(
+                format!(
+                    "Cannot open terminal ({}): {error:#}",
+                    program.to_string_lossy()
+                ),
+                Level::Error,
+            ),
+        }
+    }
+
+    fn service_terminal(&mut self) {
+        let Some(terminal) = self.terminal.as_mut() else {
+            return;
+        };
+        let result = terminal.service();
+        let overflow = terminal.session.take_overflow();
+        if overflow {
+            self.toast(
+                "Terminal input buffer full; excess input discarded",
+                Level::Info,
+            );
+        }
+        match result {
+            Ok(Some(status)) => {
+                use std::os::unix::process::ExitStatusExt;
+                let message = if let Some(signal) = status.signal() {
+                    format!("Shell terminated by signal {signal}; refreshing Library")
+                } else if status.success() {
+                    "Terminal closed; refreshing Library".into()
+                } else {
+                    format!(
+                        "Shell exited with status {}; refreshing Library",
+                        status.code().unwrap_or(1)
+                    )
+                };
+                self.close_terminal(message);
+            }
+            Err(error) => {
+                self.close_terminal(format!("Terminal failed: {error}; refreshing Library"))
+            }
+            Ok(None) => {}
+        }
+    }
+
+    fn close_terminal(&mut self, message: String) {
+        self.terminal.take();
+        self.terminal_refresh_pending = true;
+        self.toast(message, Level::Info);
+        self.finish_terminal_refresh();
+    }
+
+    fn finish_terminal_refresh(&mut self) {
+        if !self.terminal_refresh_pending
+            || self.tasks_running > 0
+            || self.batch_running
+            || self.single_write_running
+            || !self.pending_writes.is_empty()
+        {
+            return;
+        }
+        self.terminal_refresh_pending = false;
+        self.latest_scan_task = None;
+        self.root_stamp = None;
+        self.ws.reads.clear();
+        self.sync.external_changed();
+        self.rescan();
+    }
+
+    pub fn terminal_cursor_hidden(&self) -> bool {
+        self.terminal
+            .as_ref()
+            .is_some_and(|terminal| !terminal.cursor_visible())
+    }
+
     pub fn rescan(&mut self) {
         // Configuration and discovered local agents belong to the same coherent
         // inventory as the replacement snapshot, so load all three in the worker.
@@ -2634,6 +2777,7 @@ impl App {
             height: rows[2].y.saturating_sub(area.y),
             ..area
         };
+        self.terminal_area = overlay_area;
         if !overlay_area.is_empty() {
             if let Some(m) = self.modal.as_mut() {
                 m.draw(f, overlay_area, &ctx);
@@ -2643,6 +2787,9 @@ impl App {
             }
             if let Some(palette) = self.command_palette.as_mut() {
                 palette.draw(f, overlay_area, &ctx);
+            }
+            if let Some(terminal) = self.terminal.as_mut() {
+                terminal.draw(f, overlay_area, &self.settings.theme);
             }
             // Above everything: a notification should be readable over a dialog.
             self.toasts.draw(f, overlay_area, &self.settings.theme);
@@ -2967,6 +3114,31 @@ impl App {
 
     fn draw_footer(&mut self, f: &mut Frame, area: Rect) {
         self.footer_message_rect = Rect::default();
+        if let Some(terminal) = &self.terminal {
+            let hints = if terminal.close_prompt {
+                [("y", "close"), ("n/Esc", "keep"), ("^\\", "send literal")]
+            } else {
+                [
+                    ("exit/^D", "close"),
+                    ("^\\", "close…"),
+                    ("⇧PgUp/PgDn", "scroll"),
+                ]
+            };
+            let th = &self.settings.theme;
+            let mut spans = Vec::new();
+            for (key, label) in hints {
+                spans.push(Span::styled(key, th.key_hint()));
+                spans.push(Span::styled(
+                    format!(" {label}  "),
+                    Style::default().fg(th.placeholder),
+                ));
+            }
+            f.render_widget(
+                Paragraph::new(Line::from(spans)).style(Style::reset()),
+                area,
+            );
+            return;
+        }
         if area.is_empty() {
             return;
         }

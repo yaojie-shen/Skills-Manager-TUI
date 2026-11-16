@@ -9,6 +9,7 @@ use ratatui::{Frame, layout::Rect, style::Style, text::Line, widgets::Paragraph}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Open,
+    Terminal,
     EditMembers,
     Description,
     Color,

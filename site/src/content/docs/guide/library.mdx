@@ -59,6 +59,16 @@ Open a skill preview from any TUI view to see compact metadata, the skill's file
 
 Markdown files use the regular rendered preview. Other text has line numbers. Binary and unreadable files show an explanation; text previews are limited to 256 KiB and say when they are truncated. Symlinked directories never expand, and symlinked files are read only when their resolved target stays inside the skill directory. The browser is read-only and uses the existing `ui.icons` setting for Nerd Font icons or text markers.
 
+## Open a terminal in a skill
+
+Select a Library skill, open **Actions** (`a` or right-click), and choose **Open terminal** (`!`). The same action is available in Tags, Presets, and Repos skill panels, but not Agent deployments or groups. The popup starts in the skill's current directory in the Library. Missing or invalid skill files cannot be opened.
+
+It runs `$SHELL` directly, without arguments, or `/bin/sh` when unset or empty. The child inherits your environment with `TERM=xterm-256color` and without `COLUMNS` or `LINES`. `exit` or Ctrl-D closes the shell and refreshes the Library. Ctrl-C and Esc go to the program, not the TUI. Ctrl-\ asks **End the shell and close the terminal?**: `y` ends it; `n` or Esc keeps it; Ctrl-\ again sends a literal Ctrl-\ to the program. Other keys or paste dismiss that prompt without forwarding input.
+
+Shift+PageUp / Shift+PageDown scroll through 1,000 lines of history; wheel scrolling moves three lines. On an alternate screen without mouse reporting, the wheel sends arrow keys instead. Programs that enable mouse reporting receive events inside the content area. Typing or pasting returns to live output. Outside clicks never dismiss the terminal, and F1 belongs to the program while it is open.
+
+Only one terminal can be open; sessions are not saved. The emulator supports common text applications, colors, CJK, and bracketed paste, but is not a full desktop terminal replacement. Below 20 columns × 4 content rows, resize the popup to see it again; the shell stays alive. Closing the popup ends the shell and the program running in it, like closing a terminal window; background jobs started with `&` may keep running.
+
 ## How installed skills are named
 
 The install command above uses `--repo-alias toolbox`, so Skills Manager stores the selected skill under `repos/toolbox/`. Installation prints the full Library key for use in later commands.

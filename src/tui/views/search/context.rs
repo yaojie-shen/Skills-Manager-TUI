@@ -17,6 +17,16 @@ impl SearchView {
             items.push(Item::new(cmd, label, key, enabled, reason, group))
         };
         add(Open, "View skill", KeyCode::Enter, true, "", 0);
+        if self.scope_agent.is_none() {
+            add(
+                Terminal,
+                "Open terminal",
+                KeyCode::Char('!'),
+                present,
+                "Skill files are unavailable",
+                0,
+            );
+        }
         if ctx.settings.tags_enabled {
             add(
                 Tags,
@@ -103,6 +113,10 @@ impl SearchView {
                 self.open_preview(ctx);
                 vec![]
             }
+            Command::Terminal => self
+                .selected(ctx)
+                .map(|r| vec![Action::OpenTerminal(r.key.clone())])
+                .unwrap_or_default(),
             Command::Tags => self.act_tags(ctx),
             Command::Note => self.act_note(ctx),
             Command::Deploy => self.act_deploy(ctx),

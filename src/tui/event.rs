@@ -16,6 +16,7 @@ pub enum Msg {
     Mouse(MouseEvent),
     Resize,
     Tick,
+    TerminalOutput(u64),
     SyncPublishing,
     SyncStatus(u64, Result<skills::ops::sync::Status>),
     /// Read-only skill browser work. This deliberately bypasses `Task` so it

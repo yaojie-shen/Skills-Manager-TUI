@@ -27,6 +27,7 @@ mod repository_picker;
 mod settings;
 mod sync_coordinator;
 mod sync_picker;
+mod terminal;
 mod text;
 mod theme;
 mod toast;
@@ -50,6 +51,7 @@ type Term = ratatui::Terminal<backend::WideCellBackend<std::io::Stdout>>;
 pub fn run(ws: skills::Workspace, launch_dir: Option<&std::path::Path>) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut app = app::App::new_with_launch_directory(ws, tx.clone(), launch_dir)?;
+    app.terminal_shell = std::env::var_os("SHELL");
     let xdg = std::env::var_os("XDG_STATE_HOME");
     let home = std::env::var_os("HOME");
     if let Some(path) = view_state::state_path(xdg.as_deref(), home.as_deref()) {
@@ -81,13 +83,15 @@ pub fn run(ws: skills::Workspace, launch_dir: Option<&std::path::Path>) -> Resul
                 continue;
             }
             let msg = rx.recv()?;
+            let frame_started = std::time::Instant::now();
             app.handle(msg);
-            // Drain anything else queued so bursts of ticks/keys coalesce into one frame.
-            while let Ok(m) = rx.try_recv() {
-                app.handle(m);
-                if app.should_quit() {
-                    break;
-                }
+            // Bound the whole frame, not just each PTY read: output wakes can
+            // replenish this queue continuously while a child floods its PTY.
+            if !app.should_quit() && !app.has_external() {
+                drain_frame_messages(&rx, frame_started, |msg| {
+                    app.handle(msg);
+                    !app.should_quit() && !app.has_external()
+                });
             }
             // On quit, main prints any remaining warnings after the terminal is restored.
             if app.should_quit() {
@@ -103,6 +107,23 @@ pub fn run(ws: skills::Workspace, launch_dir: Option<&std::path::Path>) -> Resul
     result
 }
 
+const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(16);
+
+fn drain_frame_messages<T>(
+    rx: &mpsc::Receiver<T>,
+    started: std::time::Instant,
+    mut handle: impl FnMut(T) -> bool,
+) {
+    while started.elapsed() < FRAME_BUDGET {
+        let Ok(message) = rx.try_recv() else {
+            break;
+        };
+        if !handle(message) {
+            break;
+        }
+    }
+}
+
 /// Frame cannot unset a cursor requested by an underlying text owner. Apply
 /// read-only help's cursor policy after Ratatui finishes drawing; a normal
 /// frame restores the text owner's caret as soon as the help closes.
@@ -111,7 +132,7 @@ fn draw_frame<B: Backend>(
     app: &mut app::App,
 ) -> Result<(), B::Error> {
     terminal.draw(|frame| app.draw(frame))?;
-    if app.context_help_open() {
+    if app.context_help_open() || app.terminal_cursor_hidden() {
         terminal.hide_cursor()?;
     }
     Ok(())
@@ -167,4 +188,40 @@ fn install_panic_hook() {
         let _ = restore(&mut std::io::stdout());
         default(info);
     }));
+}
+
+#[cfg(test)]
+mod frame_budget_tests {
+    use super::*;
+
+    #[test]
+    fn continuous_producer_yields_without_reordering_or_dropping() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(0).unwrap();
+        let mut next = 0;
+        drain_frame_messages(&rx, std::time::Instant::now(), |value| {
+            assert_eq!(value, next);
+            next += 1;
+            tx.send(next).unwrap();
+            assert!(next < 10_000_000, "continuous producer starved drawing");
+            true
+        });
+        assert!(next > 0);
+        assert_eq!(rx.try_recv().unwrap(), next);
+    }
+
+    #[test]
+    fn expired_budget_and_handler_break_leave_messages_queued() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        drain_frame_messages(&rx, std::time::Instant::now() - FRAME_BUDGET, |_| {
+            panic!("expired frame")
+        });
+        drain_frame_messages(&rx, std::time::Instant::now(), |value| {
+            assert_eq!(value, 1);
+            false
+        });
+        assert_eq!(rx.try_recv().unwrap(), 2);
+    }
 }
