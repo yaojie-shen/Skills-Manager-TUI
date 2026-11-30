@@ -741,6 +741,103 @@ fn executable_agent_is_detected_before_any_configuration_directory_exists() {
 }
 
 #[test]
+fn antigravity_cli_is_detected_in_user_bin() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("antigravity-user-bin");
+    let home = f.0.join("home");
+    let binary = home.join(".local/bin/agy");
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::write(&binary, "must not execute").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        skills::agents::detect_in(&home, &f.0.join("project"), &[]),
+        std::collections::BTreeSet::from(["antigravity-cli".into()])
+    );
+}
+
+#[test]
+fn antigravity_cli_is_detected_in_executable_dirs() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("antigravity-executable-dirs");
+    let bin = f.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let binary = bin.join("agy");
+    std::fs::write(&binary, "must not execute").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        skills::agents::detect_in(&f.0.join("home"), &f.0.join("project"), &[bin]),
+        std::collections::BTreeSet::from(["antigravity-cli".into()])
+    );
+}
+
+#[test]
+fn antigravity_cli_non_executable_is_not_detected() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("antigravity-non-executable");
+    let home = f.0.join("home");
+    let bin = f.0.join("bin");
+    for directory in [&bin, &home.join(".local/bin")] {
+        std::fs::create_dir_all(directory).unwrap();
+        let binary = directory.join("agy");
+        std::fs::write(&binary, "must not execute").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(skills::agents::detect_in(&home, &f.0.join("project"), &[bin]).is_empty());
+}
+
+#[test]
+fn antigravity_cli_skills_directory_is_not_installation_evidence() {
+    let f = Fixture::new("antigravity-directory-only");
+    let home = f.0.join("home");
+    std::fs::create_dir_all(home.join(".gemini/config/skills")).unwrap();
+    assert!(skills::agents::detect_in(&home, &f.0.join("project"), &[]).is_empty());
+}
+
+#[test]
+fn antigravity_cli_search_roots_match_documented_discovery() {
+    let definition = skills::agents::BUILTINS
+        .iter()
+        .find(|a| a.key == "antigravity-cli")
+        .expect("Antigravity CLI must be a built-in agent");
+    assert_eq!(
+        definition.search_dirs(false),
+        ["~/.gemini/config/skills", "~/.agents/skills"]
+    );
+    assert_eq!(definition.search_dirs(true), [".agents/skills"]);
+}
+
+#[test]
+fn antigravity_cli_deploy_creates_missing_global_skills_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("antigravity-deploy");
+    let home = f.0.join("home");
+    let project = f.0.join("project");
+    let binary = home.join(".local/bin/agy");
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::write(&binary, "must not execute").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut ws = f.ws();
+    targets::discover_in(&mut ws, &project, &home).unwrap();
+    let agent = targets::visible_agents(&ws)
+        .find(|a| a.key == "antigravity-cli")
+        .expect("installed Antigravity CLI must be visible")
+        .clone();
+    let destination = home.join(".gemini/config/skills");
+    assert_eq!(agent.skills_path(), destination);
+    assert!(!destination.exists());
+    targets::apply(&ws, &["sample".into()], &[(agent.clone(), true)], None).unwrap();
+    assert_eq!(
+        std::fs::read_link(destination.join("sample")).unwrap(),
+        ws.root.join("sample")
+    );
+    assert!(
+        targets::scan_deployed(&ws, &agent)
+            .unwrap()
+            .contains("sample")
+    );
+}
+
+#[test]
 fn trae_cli_generations_follow_public_installer_links() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let f = Fixture::new("trae-cli-generations");

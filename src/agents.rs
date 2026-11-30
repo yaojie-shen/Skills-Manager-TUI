@@ -40,6 +40,12 @@ agents![
         ".agents/skills"
     ),
     (
+        "antigravity-cli",
+        "Antigravity CLI",
+        "~/.gemini/config/skills",
+        ".agents/skills"
+    ),
+    (
         "opencode",
         "OpenCode",
         "~/.config/opencode/skills",
@@ -115,6 +121,8 @@ impl AgentDefinition {
             // https://geminicli.com/docs/cli/skills/
             ("gemini-cli", false) => &["~/.agents/skills"],
             ("gemini-cli", true) => &[".gemini/skills"],
+            // Verified with Antigravity CLI 1.5.20 bundled docs; ~/.agents/skills since 1.5.16.
+            ("antigravity-cli", false) => &["~/.agents/skills"],
             // https://opencode.ai/docs/skills/
             ("opencode", false) => &["~/.agents/skills", "~/.claude/skills"],
             ("opencode", true) => &[".agents/skills", ".claude/skills"],

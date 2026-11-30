@@ -45,6 +45,12 @@ const IDENTITIES: &[ProductIdentity] = &[
         extension: None,
     },
     ProductIdentity {
+        key: "antigravity-cli",
+        command: "agy",
+        applications: &[],
+        extension: None,
+    },
+    ProductIdentity {
         key: "windsurf",
         command: "windsurf",
         applications: &["Windsurf.app"],
