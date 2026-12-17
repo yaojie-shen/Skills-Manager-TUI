@@ -295,6 +295,12 @@ fn extract_zip(
     let mut ranges = Vec::with_capacity(archive.len());
     for index in 0..archive.len() {
         let entry = archive.by_index_raw(index)?;
+        // The ZIP reader picks a decompressor when data is first read, which
+        // never happens for a directory: refuse unreadable methods here.
+        let method = entry.compression();
+        if !zip::SUPPORTED_COMPRESSION_METHODS.contains(&method) {
+            bail!("ZIP archive uses an unsupported compression method: {method}");
+        }
         if entry.compressed_size() == 0 {
             continue;
         }
@@ -311,8 +317,12 @@ fn extract_zip(
     let mut remaining = byte_limit;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).context("reading ZIP entry")?;
-        let relative = safe_path(Path::new(entry.name()))?;
-        let mode = entry.unix_mode().unwrap_or(0);
+        let relative = safe_path(Path::new(&*entry.name().context("reading ZIP entry name")?))?;
+        // The Unix mode is the upper half of the external attributes. The ZIP
+        // reader ignores it for entries marked as made on MS-DOS, so read it
+        // from the attributes directly: a link is refused whichever system
+        // the entry claims to come from.
+        let mode = entry.external_attributes() >> 16;
         let kind = mode & 0o170000;
         if kind != 0 && kind != 0o100000 && kind != 0o040000 {
             bail!(
@@ -762,6 +772,21 @@ mod tests {
         bytes[central + 10..central + 12].copy_from_slice(&12u16.to_le_bytes());
         let (_work, result) = extract_fixture(&bytes, MAX_EXPANDED, MAX_ENTRIES);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn zip_names_without_the_utf8_flag_are_read_as_utf8_when_valid() {
+        // Some tools store UTF-8 names without setting the language encoding flag.
+        let mut bytes = zip(&[("\u{6280}\u{80fd}/SKILL.md", b"body")]);
+        let central = bytes
+            .windows(4)
+            .rposition(|bytes| bytes == b"PK\x01\x02")
+            .unwrap();
+        bytes[7] &= !0x08;
+        bytes[central + 9] &= !0x08;
+        let (work, result) = extract_fixture(&bytes, MAX_EXPANDED, MAX_ENTRIES);
+        result.unwrap();
+        assert!(work.path().join("tree/\u{6280}\u{80fd}/SKILL.md").is_file());
     }
 
     #[test]
