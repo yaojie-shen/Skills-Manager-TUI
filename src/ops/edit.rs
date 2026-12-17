@@ -1,4 +1,7 @@
 //! Metadata edits (tags, notes, baseline), rename and remove.
+//!
+//! Removal deletes a skill's content last, after everything that refers to
+//! it; `remove_with_policy` states the order and why.
 
 use crate::Workspace;
 use crate::config::Config;
@@ -338,7 +341,8 @@ enum DeploymentRemoval {
     Preserve,
 }
 
-/// Remove a skill: undeploy everywhere, delete the directory, and (unless kept) its metadata.
+/// Remove a skill: undeploy everywhere, then (unless kept) drop its group
+/// references and metadata, and delete the directory last.
 pub fn remove(ws: &Workspace, snap: &Snapshot, key: &str, keep_meta: bool) -> Result<Vec<String>> {
     remove_with_policy(ws, snap, key, keep_meta, DeploymentRemoval::Undeploy)
 }
@@ -352,6 +356,14 @@ fn remove_preserving_deployments(
     remove_with_policy(ws, snap, key, keep_meta, DeploymentRemoval::Preserve)
 }
 
+/// Each step removes something that is cheaper to bring back than what the
+/// next one removes: agent links, then tag and preset references, then the
+/// metadata record, then the content, which nothing can bring back. A write
+/// that is refused before the last step therefore leaves the content in the
+/// Library, still listed, and the same removal can be run again to finish. If
+/// deleting the content itself fails, the references and the record are
+/// already gone while the content stays; running the removal again finishes
+/// it.
 fn remove_with_policy(
     ws: &Workspace,
     snap: &Snapshot,
@@ -386,28 +398,98 @@ fn remove_with_policy(
             deploy::apply(&unlink)?;
         }
     }
+    if !keep_meta {
+        // A kept metadata record represents a deliberately restorable Missing
+        // skill, so keep its Tags and Preset memberships as well.
+        Config::rename_tag_skill(&ws.root, key, None)?;
+        for p in ws.presets.list()? {
+            if ws.presets.remove_skill(&p.name, key)? {
+                log.push(format!("updated preset {}", p.name));
+            }
+        }
+        ws.meta.remove(key)?;
+        log.push("removed metadata".into());
+    }
     if rec.status.is_present() || rec.path.exists() {
         if crate::util::is_symlink(&rec.path) {
-            std::fs::remove_file(&rec.path)?;
+            std::fs::remove_file(&rec.path)
+                .with_context(|| format!("removing {}", rec.path.display()))?;
         } else {
             std::fs::remove_dir_all(&rec.path)
                 .with_context(|| format!("removing {}", rec.path.display()))?;
         }
         log.push(format!("removed directory {}", rec.path.display()));
     }
-    if !keep_meta {
-        ws.meta.remove(key)?;
-        log.push("removed metadata".into());
-    }
-    if !keep_meta {
-        Config::rename_tag_skill(&ws.root, key, None)?;
-        // A kept metadata record represents a deliberately restorable Missing
-        // skill, so keep its Tags and Preset memberships as well.
-        for p in ws.presets.list()? {
-            if ws.presets.remove_skill(&p.name, key)? {
-                log.push(format!("updated preset {}", p.name));
-            }
-        }
-    }
     Ok(log)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file_set::{Step, with_hook};
+
+    /// A local skill that a tag and a preset both name.
+    fn grouped_skill(label: &str) -> (crate::ops::DownloadDir, Workspace) {
+        let temp = crate::ops::DownloadDir::new(label).unwrap();
+        let skill = temp.path().join("demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: demo\n---\nbody\n").unwrap();
+        let ws = Workspace::open(temp.path()).unwrap();
+        Config::edit_tags(&ws.root, |tags| {
+            tags.push(crate::tag::Tag {
+                name: "work".into(),
+                skills: vec!["demo".into()],
+                color: None,
+                description: None,
+            })
+        })
+        .unwrap();
+        ws.presets
+            .save(&crate::preset::Preset {
+                name: "daily".into(),
+                skills: vec!["demo".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        (temp, ws)
+    }
+
+    /// Remove `demo` while publication into `store` fails.
+    fn remove_with_failing_store(ws: &Workspace, store: std::path::PathBuf) -> anyhow::Error {
+        let snapshot = ws.scan().unwrap();
+        with_hook(
+            Box::new(move |step, _, path| {
+                if step == Step::Publish && path.starts_with(&store) {
+                    Err(std::io::Error::other("injected publication failure"))
+                } else {
+                    Ok(())
+                }
+            }),
+            || remove(ws, &snapshot, "demo", false),
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn failed_tag_publication_leaves_the_skill_in_place() {
+        let (_temp, ws) = grouped_skill("remove-tag-publication");
+        let error = remove_with_failing_store(&ws, ws.tags.dir.clone());
+        assert!(format!("{error:#}").contains("injected publication failure"));
+        assert!(ws.skill_path("demo").join("SKILL.md").is_file());
+        assert_eq!(Config::load(&ws.root).unwrap().skill_tags("demo"), ["work"]);
+        assert_eq!(ws.presets.load("daily").unwrap().unwrap().skills, ["demo"]);
+    }
+
+    #[test]
+    fn failed_preset_publication_leaves_the_skill_in_place() {
+        let (_temp, ws) = grouped_skill("remove-preset-publication");
+        let error = remove_with_failing_store(&ws, ws.presets.dir.clone());
+        assert!(format!("{error:#}").contains("injected publication failure"));
+        assert!(ws.skill_path("demo").join("SKILL.md").is_file());
+        assert_eq!(ws.presets.load("daily").unwrap().unwrap().skills, ["demo"]);
+        // Finishing the removal afterwards needs nothing but the same call.
+        remove(&ws, &ws.scan().unwrap(), "demo", false).unwrap();
+        assert!(!ws.skill_path("demo").exists());
+        assert!(ws.presets.load("daily").unwrap().unwrap().skills.is_empty());
+    }
 }
