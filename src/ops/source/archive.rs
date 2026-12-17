@@ -663,6 +663,107 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// A one-file archive with its central record rewritten: the creator
+    /// system byte and the Unix mode held in the external attributes.
+    fn zip_made_by(system: u8, unix_mode: u32) -> Vec<u8> {
+        let mut bytes = zip(&[("entry", b"../../outside")]);
+        let central = bytes
+            .windows(4)
+            .rposition(|bytes| bytes == b"PK\x01\x02")
+            .unwrap();
+        bytes[central + 5] = system;
+        bytes[central + 38..central + 42].copy_from_slice(&(unix_mode << 16).to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn zip_links_are_rejected_whichever_system_made_the_entry() {
+        // Creator systems: MS-DOS, Unix, NTFS. Kinds: symlink, FIFO, character device.
+        for system in [0, 3, 10] {
+            for kind in [0o120000, 0o010000, 0o020000] {
+                let bytes = zip_made_by(system, kind | 0o777);
+                let (work, result) = extract_fixture(&bytes, MAX_EXPANDED, MAX_ENTRIES);
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("link or unsupported entry"),
+                    "system {system}, kind {kind:o}: {error}"
+                );
+                assert!(fs::symlink_metadata(work.path().join("tree/entry")).is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_modes_keep_execute_bits_and_drop_special_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        for system in [0, 3, 10] {
+            for (stored, expected) in [(0o106755, 0o755), (0o100600, 0o644), (0, 0o644)] {
+                let bytes = zip_made_by(system, stored);
+                let (work, result) = extract_fixture(&bytes, MAX_EXPANDED, MAX_ENTRIES);
+                result.unwrap();
+                let mode = fs::metadata(work.path().join("tree/entry"))
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o7777, expected, "system {system}, mode {stored:o}");
+            }
+        }
+    }
+
+    #[test]
+    fn zip_entries_that_cannot_be_read_as_declared_are_rejected() {
+        let original = zip(&[("skill/SKILL.md", &[b'a'; 4096])]);
+        let central = original
+            .windows(4)
+            .rposition(|bytes| bytes == b"PK\x01\x02")
+            .unwrap();
+        let mut hostile = Vec::new();
+        // Encrypted: general purpose bit 0 in the local and central headers.
+        let mut bytes = original.clone();
+        bytes[6] |= 1;
+        bytes[central + 8] |= 1;
+        hostile.push(bytes);
+        // Compression methods this build cannot read: bzip2 and AES.
+        for method in [12u16, 99] {
+            let mut bytes = original.clone();
+            bytes[8..10].copy_from_slice(&method.to_le_bytes());
+            bytes[central + 10..central + 12].copy_from_slice(&method.to_le_bytes());
+            hostile.push(bytes);
+        }
+        // A declared size smaller or larger than the data.
+        for size in [16u32, 1 << 20] {
+            let mut bytes = original.clone();
+            bytes[central + 24..central + 28].copy_from_slice(&size.to_le_bytes());
+            hostile.push(bytes);
+        }
+        for (case, bytes) in hostile.iter().enumerate() {
+            let (work, result) = extract_fixture(bytes, MAX_EXPANDED, MAX_ENTRIES);
+            assert!(result.is_err(), "accepted case {case}");
+            let written = fs::read(work.path().join("tree/skill/SKILL.md")).unwrap_or_default();
+            assert!(written.len() <= 4096, "case {case} wrote too much");
+        }
+    }
+
+    #[test]
+    fn zip_directories_declaring_an_unreadable_method_are_rejected() {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        writer.add_directory("skill/", options).unwrap();
+        writer.start_file("skill/SKILL.md", options).unwrap();
+        writer.write_all(b"content").unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let central = bytes
+            .windows(4)
+            .position(|bytes| bytes == b"PK\x01\x02")
+            .unwrap();
+        // bzip2 on the directory: it has no data, so nothing is ever decompressed.
+        bytes[8..10].copy_from_slice(&12u16.to_le_bytes());
+        bytes[central + 10..central + 12].copy_from_slice(&12u16.to_le_bytes());
+        let (_work, result) = extract_fixture(&bytes, MAX_EXPANDED, MAX_ENTRIES);
+        assert!(result.is_err());
+    }
+
     #[test]
     fn rejects_duplicate_files_and_truncated_contents() {
         let repeated = tar(&[
