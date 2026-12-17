@@ -86,6 +86,11 @@ pub struct Repository {
 
 impl Repository {
     /// Refresh available and installed upstream entries without writing the Library.
+    ///
+    /// The comparison is by content, so this source's installed skills are
+    /// hashed here: browsing inventories carry no content hashes, and a skill
+    /// without one cannot be told apart from a locally changed skill. Skills
+    /// from other sources are not verified.
     pub fn refresh_inventory(
         ws: &Workspace,
         alias: &str,
@@ -98,9 +103,10 @@ impl Repository {
         let reference = crate::ops::install::InstallRef::from_source(&repository.source("", None))?;
         let fetched =
             FetchedRepository::fetch_with_progress(ws, &reference, Some(alias), progress)?;
-        let result = ws
-            .inventory()
-            .and_then(|snapshot| fetched.inventory(&snapshot));
+        let result = ws.meta.list_keys().and_then(|mut keys| {
+            keys.retain(|key| alias_of(key) == Some(alias));
+            fetched.inventory(&ws.scan_selected(&keys)?)
+        });
         fetched.cleanup();
         result
     }
@@ -450,7 +456,13 @@ pub struct FetchedRepository {
     pub invalid: std::collections::BTreeMap<String, String>,
 }
 impl FetchedRepository {
-    /// Compare this fetched tree with a full, read-only Library snapshot.
+    /// Compare this fetched tree with a read-only Library snapshot.
+    ///
+    /// The snapshot must carry content hashes for this source's installed
+    /// skills (`Workspace::scan` or `scan_selected`). For a valid upstream
+    /// skill whose path matches an installed one, `Installed` and `Update`
+    /// need the installed skill's current hash; without it the entry is
+    /// `Changed`. Pairing a possible move needs that hash as well.
     pub fn inventory(&self, snapshot: &Snapshot) -> Result<RepositoryInventory> {
         struct Candidate {
             entry: RepositoryInventoryEntry,

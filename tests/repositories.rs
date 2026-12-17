@@ -1293,6 +1293,167 @@ fn directory_fingerprint(root: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
+fn install_all(f: &Fixture, alias: &str, paths: &[&str]) {
+    let fetched = f.fetch(alias);
+    let paths: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
+    fetched.install(&f.ws, &paths, &BTreeMap::new()).unwrap();
+    fetched.cleanup();
+}
+
+fn edit_installed(f: &Fixture, key: &str, name: &str) {
+    std::fs::write(
+        f.ws.skill_path(key).join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: Sample skill\n---\nchanged locally\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn repository_refresh_compares_installed_content_without_prior_verification() {
+    let f = Fixture::new();
+    for name in ["same", "upstream", "local", "both"] {
+        f.put(name, name, "base");
+    }
+    f.put("old-place", "moved", "base");
+    f.commit();
+    install_all(
+        &f,
+        "example",
+        &["same", "upstream", "local", "both", "old-place"],
+    );
+
+    f.put("upstream", "upstream", "changed upstream");
+    f.put("both", "both", "changed upstream");
+    std::fs::rename(f.repo.join("old-place"), f.repo.join("new-place")).unwrap();
+    f.commit();
+    edit_installed(&f, "repos/example/local", "local");
+    edit_installed(&f, "repos/example/both", "both");
+
+    // Startup and browsing never hash repository content; refresh must not
+    // depend on an earlier verification or on a same-named agent directory.
+    let browsing = f.ws.inventory().unwrap();
+    assert_eq!(browsing.skills.len(), 5);
+    assert!(
+        browsing
+            .skills
+            .iter()
+            .all(|record| record.current_hash.is_none())
+    );
+
+    let before = directory_fingerprint(&f.ws.root);
+    let stamp = skills::reconcile::watch::stamp(&f.ws.root, &f.ws.config).unwrap();
+    let states: BTreeMap<_, _> = Repository::refresh_inventory(&f.ws, "example", &mut |_| {})
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| (entry.path, entry.state))
+        .collect();
+    assert_eq!(directory_fingerprint(&f.ws.root), before);
+    // Reading content must not look like a Library change to the TUI's
+    // poller: the rescan it triggers would discard this very result.
+    assert!(skills::reconcile::watch::stamp(&f.ws.root, &f.ws.config).unwrap() == stamp);
+
+    let key = |name: &str| format!("repos/example/{name}");
+    assert_eq!(
+        states,
+        BTreeMap::from([
+            (
+                "both".to_string(),
+                RepositoryInventoryState::Changed {
+                    key: key("both"),
+                    update_available: true,
+                }
+            ),
+            (
+                "local".to_string(),
+                RepositoryInventoryState::Changed {
+                    key: key("local"),
+                    update_available: false,
+                }
+            ),
+            (
+                // The old path is paired with the new one instead of being
+                // listed as missing upstream next to an available skill.
+                "new-place".to_string(),
+                RepositoryInventoryState::PossibleMove {
+                    key: key("moved"),
+                    from: "old-place".into(),
+                }
+            ),
+            (
+                // Content equal to the baseline and to upstream is not a
+                // local change.
+                "same".to_string(),
+                RepositoryInventoryState::Installed {
+                    key: key("same"),
+                    covered: false,
+                }
+            ),
+            (
+                // An unmodified skill with a newer upstream is a plain update.
+                "upstream".to_string(),
+                RepositoryInventoryState::Update {
+                    key: key("upstream"),
+                }
+            ),
+        ])
+    );
+}
+
+#[test]
+fn cli_repository_refresh_reports_content_state_without_prior_verification() {
+    let f = Fixture::new();
+    f.put("clean", "clean", "base");
+    f.put("stale", "stale", "base");
+    f.put("edited", "edited", "base");
+    f.commit();
+    install_all(&f, "example", &["clean", "stale", "edited"]);
+    f.put("stale", "stale", "changed upstream");
+    f.commit();
+    edit_installed(&f, "repos/example/edited", "edited");
+
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_skills"))
+            .env("HOME", f.dir.join("fake-home"))
+            .arg("--root")
+            .arg(&f.ws.root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let report: serde_json::Value =
+        serde_json::from_str(&run(&["--json", "repos", "refresh", "example"])).unwrap();
+    let kinds: BTreeMap<_, _> = report["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["path"].as_str().unwrap().to_string(),
+                entry["state"]["kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        BTreeMap::from([
+            ("clean".to_string(), "installed".to_string()),
+            ("edited".to_string(), "changed".to_string()),
+            ("stale".to_string(), "update".to_string()),
+        ])
+    );
+    assert_eq!(
+        run(&["repos", "refresh", "example"]),
+        "clean: installed\nedited: changed\nstale: update\n"
+    );
+}
+
 #[test]
 fn explicit_scopes_share_content_without_registering_or_installing_new_upstream_skills() {
     let f = Fixture::new();

@@ -540,6 +540,110 @@ fn failed_update_check_stays_in_health_after_the_next_snapshot() {
     );
 }
 
+fn git(repository: &std::path::Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn source_refresh_shows_an_unmodified_source_as_current() {
+    let temp = skills::ops::DownloadDir::new("source-refresh-ui").unwrap();
+    let root = temp.path().join("root");
+    let upstream = temp.path().join("upstream");
+    std::fs::create_dir_all(&root).unwrap();
+    Config {
+        agents: vec![],
+        ..Default::default()
+    }
+    .save(&root)
+    .unwrap();
+    for name in ["alpha", "beta"] {
+        let directory = upstream.join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Sample skill\n---\n{name}\n"),
+        )
+        .unwrap();
+    }
+    git(&upstream, &["init", "-q", "-b", "main"]);
+    git(&upstream, &["add", "."]);
+    git(
+        &upstream,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Sample",
+        ],
+    );
+    let ws = Workspace::open(&root).unwrap();
+    let reference = skills::ops::install::parse_ref(
+        &format!("file://{}", upstream.display()),
+        Some("main"),
+        None,
+    )
+    .unwrap();
+    let fetched =
+        skills::repository::FetchedRepository::fetch(&ws, &reference, Some("demo")).unwrap();
+    fetched
+        .install(&ws, &["alpha".into(), "beta".into()], &BTreeMap::new())
+        .unwrap();
+    fetched.cleanup();
+    // A short source name leaves room for per-skill status labels.
+    skills::repository::Repository::rename(&ws, "demo", "Demo").unwrap();
+
+    let (tx, rx) = channel();
+    let mut app = App::new_with_launch_directory(ws, tx, Some(&root)).unwrap();
+    app.apply(Action::SwitchTab(Tab::Repos));
+    // Browsing has not verified anything; the refresh compares content itself.
+    assert_eq!(app.snap.skills.len(), 2);
+    assert!(
+        app.snap
+            .skills
+            .iter()
+            .all(|record| record.current_hash.is_none())
+    );
+    app.apply(Action::Spawn(Task::RefreshRepository("demo".into())));
+    let id = app.repository_refresh_tasks["demo"];
+    let message = wait_for_msg_matching(
+        &rx,
+        "source refresh",
+        |msg| matches!(msg, Msg::Task(task, _) if *task == id),
+    );
+    let Msg::Task(task, output) = message else {
+        unreachable!()
+    };
+    let toasts: Vec<_> = app
+        .on_task(task, *output)
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Toast(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(toasts, ["demo is current"]);
+
+    let screen = screen(&mut app);
+    assert!(screen.contains("Current"), "{screen}");
+    assert!(!screen.contains("Local changes"), "{screen}");
+    assert!(!screen.contains("attention"), "{screen}");
+}
+
 #[test]
 fn explicit_verification_reloads_configuration_and_agent_inventory() {
     let (_temp, mut app, rx) = fixture();
