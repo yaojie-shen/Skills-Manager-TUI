@@ -1296,7 +1296,12 @@ impl SearchView {
         let Some(r) = self.selected(ctx) else {
             return vec![];
         };
-        vec![Action::OpenModal(Box::new(Modal::remove(&r.key)))]
+        match edit::RemovalIdentity::read(&r.path) {
+            Ok(confirmed) => vec![Action::OpenModal(Box::new(Modal::remove(
+                &r.key, confirmed,
+            )))],
+            Err(error) => vec![Action::Error(format!("{error:#}"))],
+        }
     }
 }
 

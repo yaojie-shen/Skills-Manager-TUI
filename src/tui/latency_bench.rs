@@ -110,7 +110,8 @@ fn representative_tui_latency() {
     }
     let key = keys[0].clone();
     let start = Instant::now();
-    app.modal = Some(super::modal::Modal::remove(&key));
+    let confirmed = skills::ops::edit::RemovalIdentity::read(&app.ws.skill_path(&key)).unwrap();
+    app.modal = Some(super::modal::Modal::remove(&key, confirmed));
     app.handle(super::event::Msg::Key(crossterm::event::KeyEvent::from(
         crossterm::event::KeyCode::Char('y'),
     )));

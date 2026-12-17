@@ -1,7 +1,8 @@
 //! Metadata edits (tags, notes, baseline), rename and remove.
 //!
 //! Removal deletes a skill's content last, after everything that refers to
-//! it; `remove_with_policy` states the order and why.
+//! it; `remove_with_policy` states the order and why. A removal that waited
+//! for a confirmation is tied to what was confirmed by [`RemovalIdentity`].
 
 use crate::Workspace;
 use crate::config::Config;
@@ -341,10 +342,93 @@ enum DeploymentRemoval {
     Preserve,
 }
 
+/// What stood at a skill's path when the user was asked to confirm removing it.
+///
+/// A confirmation stays open while other processes keep working, so the same
+/// path may hold something else by the time it is answered. The identity is
+/// that of the directory entry (device, inode, and whether it is a directory),
+/// not of its content: editing files inside a skill leaves the directory in
+/// place and it is still the skill that was confirmed, while a directory
+/// swapped in under the same name is not. A path with nothing at it is an
+/// identity too: confirming the removal of a Missing record must not delete a
+/// directory that turned up afterwards.
+#[derive(Debug, Clone)]
+pub struct RemovalIdentity {
+    entry: Option<(u64, u64, bool)>,
+    /// A filesystem may give a freed inode number to the next directory it
+    /// creates, which would make a directory deleted and created again look
+    /// like the confirmed one. The confirmed directory is therefore held open
+    /// for as long as the identity lives: an open directory keeps its inode,
+    /// and so its number, from being freed. A link is not held; removing one
+    /// deletes the link alone, never content.
+    _held: Option<std::sync::Arc<std::fs::File>>,
+}
+
+impl RemovalIdentity {
+    /// Read what stands at `path` now. A directory that cannot be opened, or
+    /// that is replaced while it is being opened, is not held; it is then
+    /// recognized by its numbers alone.
+    pub fn read(path: &std::path::Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let entry =
+            |metadata: &std::fs::Metadata| (metadata.dev(), metadata.ino(), metadata.is_dir());
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(Self {
+                entry: Some(entry(&metadata)),
+                _held: metadata
+                    .is_dir()
+                    .then(|| std::fs::File::open(path).ok())
+                    .flatten()
+                    .filter(|held| {
+                        held.metadata()
+                            .is_ok_and(|held| entry(&held) == entry(&metadata))
+                    })
+                    .map(std::sync::Arc::new),
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                entry: None,
+                _held: None,
+            }),
+            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    fn still_at(&self, path: &std::path::Path, key: &str) -> Result<()> {
+        anyhow::ensure!(
+            Self::read(path)?.entry == self.entry,
+            "{key} changed since it was confirmed; review and retry"
+        );
+        Ok(())
+    }
+}
+
 /// Remove a skill: undeploy everywhere, then (unless kept) drop its group
 /// references and metadata, and delete the directory last.
 pub fn remove(ws: &Workspace, snap: &Snapshot, key: &str, keep_meta: bool) -> Result<Vec<String>> {
-    remove_with_policy(ws, snap, key, keep_meta, DeploymentRemoval::Undeploy)
+    remove_with_policy(ws, snap, key, keep_meta, DeploymentRemoval::Undeploy, None)
+}
+
+/// [`remove`] for a removal that was confirmed earlier, when `confirmed` was
+/// read. The skill's path is compared with it twice. A mismatch found at the
+/// start leaves everything in place. The comparison is repeated right before
+/// the content is deleted, because the metadata writes in between take time;
+/// a mismatch found there leaves the replacement content in place after the
+/// agent links, the references and the record have already been removed. A
+/// swap in the instant between that comparison and the delete is not seen.
+pub fn remove_confirmed(
+    ws: &Workspace,
+    snap: &Snapshot,
+    key: &str,
+    confirmed: &RemovalIdentity,
+) -> Result<Vec<String>> {
+    remove_with_policy(
+        ws,
+        snap,
+        key,
+        false,
+        DeploymentRemoval::Undeploy,
+        Some(confirmed),
+    )
 }
 
 fn remove_preserving_deployments(
@@ -353,7 +437,7 @@ fn remove_preserving_deployments(
     key: &str,
     keep_meta: bool,
 ) -> Result<Vec<String>> {
-    remove_with_policy(ws, snap, key, keep_meta, DeploymentRemoval::Preserve)
+    remove_with_policy(ws, snap, key, keep_meta, DeploymentRemoval::Preserve, None)
 }
 
 /// Each step removes something that is cheaper to bring back than what the
@@ -370,11 +454,15 @@ fn remove_with_policy(
     key: &str,
     keep_meta: bool,
     deployment: DeploymentRemoval,
+    confirmed: Option<&RemovalIdentity>,
 ) -> Result<Vec<String>> {
     require_key(key)?;
     let rec = snap
         .get(key)
         .with_context(|| format!("no such skill: {key}"))?;
+    if let Some(confirmed) = confirmed {
+        confirmed.still_at(&rec.path, key)?;
+    }
     let mut log = Vec::new();
     if deployment == DeploymentRemoval::Undeploy {
         let agents: Vec<String> = snap
@@ -411,6 +499,11 @@ fn remove_with_policy(
         log.push("removed metadata".into());
     }
     if rec.status.is_present() || rec.path.exists() {
+        // The writes above took time; look again before the step that cannot
+        // be taken back.
+        if let Some(confirmed) = confirmed {
+            confirmed.still_at(&rec.path, key)?;
+        }
         if crate::util::is_symlink(&rec.path) {
             std::fs::remove_file(&rec.path)
                 .with_context(|| format!("removing {}", rec.path.display()))?;
@@ -468,6 +561,46 @@ mod tests {
             || remove(ws, &snapshot, "demo", false),
         )
         .unwrap_err()
+    }
+
+    #[test]
+    fn a_directory_swapped_in_during_the_metadata_writes_is_spared() {
+        let (_temp, ws) = grouped_skill("remove-swapped-midway");
+        let path = ws.skill_path("demo");
+        let confirmed = RemovalIdentity::read(&path).unwrap();
+        let snapshot = ws.scan().unwrap();
+        let (store, skill, moved) = (
+            ws.tags.dir.clone(),
+            path.clone(),
+            ws.root.join("moved-away"),
+        );
+        let error = with_hook(
+            Box::new(move |step, _, published| {
+                if step == Step::Publish && published.starts_with(&store) && !moved.exists() {
+                    std::fs::rename(&skill, &moved)?;
+                    std::fs::create_dir(&skill)?;
+                    std::fs::write(skill.join("kept.txt"), "kept")?;
+                }
+                Ok(())
+            }),
+            || remove_confirmed(&ws, &snapshot, "demo", &confirmed),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "demo changed since it was confirmed; review and retry"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("kept.txt")).unwrap(),
+            "kept"
+        );
+        // The refusal came after the references and the record were dropped.
+        assert!(
+            Config::load(&ws.root)
+                .unwrap()
+                .skill_tags("demo")
+                .is_empty()
+        );
     }
 
     #[test]

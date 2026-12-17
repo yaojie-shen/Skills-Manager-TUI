@@ -122,15 +122,18 @@ impl HealthView {
             },
             // Invalid on-disk content may be discarded explicitly. Missing
             // records remain informational in Repair v1.
-            Command::Remove if caps.clean => match self
-                .selected(ctx)
-                .map(|r| (r.key.clone(), r.status.clone()))
-            {
-                Some((key, SkillStatus::Invalid { reason })) => {
-                    vec![Action::OpenModal(Box::new(Modal::discard_invalid(
-                        &key, &reason,
-                    )))]
-                }
+            Command::Remove if caps.clean => match self.selected(ctx) {
+                Some(SkillRecord {
+                    key,
+                    path,
+                    status: SkillStatus::Invalid { reason },
+                    ..
+                }) => match edit::RemovalIdentity::read(path) {
+                    Ok(confirmed) => vec![Action::OpenModal(Box::new(Modal::discard_invalid(
+                        key, reason, confirmed,
+                    )))],
+                    Err(error) => vec![Action::Error(format!("{error:#}"))],
+                },
                 _ => vec![],
             },
             _ => vec![],

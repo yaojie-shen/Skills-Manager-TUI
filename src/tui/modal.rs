@@ -19,7 +19,7 @@ use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
 use skills::history;
 use skills::ops::update::{self, FileChange, Prepared, Take};
 use skills::ops::{MutationScope, deploy, edit, install};
-use skills::reconcile::{AgentDirMode, EntryState};
+use skills::reconcile::{AgentDirMode, EntryState, SkillStatus};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -595,7 +595,9 @@ impl Modal {
         .in_background(keys)
     }
 
-    pub fn remove(skill: &str) -> Self {
+    /// `confirmed` is what stood at the skill's path when the dialog opened;
+    /// the removal is refused if something else stands there on confirmation.
+    pub fn remove(skill: &str, confirmed: edit::RemovalIdentity) -> Self {
         let k = skill.to_string();
         Self::confirm_write(
             format!(" remove {skill} "),
@@ -605,7 +607,7 @@ impl Modal {
             ],
             Box::new(move |ws| {
                 let snap = ws.scan_for_links()?;
-                edit::remove(ws, &snap, &k, false).map(|_| format!("removed {k}"))
+                edit::remove_confirmed(ws, &snap, &k, &confirmed).map(|_| format!("removed {k}"))
             }),
         )
         .destructive("Remove")
@@ -614,7 +616,7 @@ impl Modal {
     /// Delete a directory that is not a usable skill. The common cause is a
     /// `git checkout` or `git clean` that removed the files but left the
     /// directory behind, since git does not track directories.
-    pub fn discard_invalid(skill: &str, reason: &str) -> Self {
+    pub fn discard_invalid(skill: &str, reason: &str, confirmed: edit::RemovalIdentity) -> Self {
         let k = skill.to_string();
         let empty = reason.contains("missing SKILL.md");
         let mut lines = vec![format!("Delete the directory \"{skill}\"?")];
@@ -632,7 +634,16 @@ impl Modal {
             lines,
             Box::new(move |ws| {
                 let snap = ws.scan_for_links()?;
-                edit::remove(ws, &snap, &k, false).map(|_| format!("discarded {k}"))
+                // The dialog offered to delete a directory that is not a
+                // usable skill; one repaired since is no longer that.
+                anyhow::ensure!(
+                    matches!(
+                        snap.get(&k).map(|record| &record.status),
+                        Some(SkillStatus::Invalid { .. })
+                    ),
+                    "{k} is no longer an invalid directory; review and retry"
+                );
+                edit::remove_confirmed(ws, &snap, &k, &confirmed).map(|_| format!("discarded {k}"))
             }),
         )
         .destructive("Delete")
@@ -2900,9 +2911,19 @@ mod picker_tests {
         for (modal, label) in [
             (Modal::delete_tag("tag"), "Delete"),
             (Modal::delete_preset("preset"), "Delete"),
-            (Modal::remove("skill"), "Remove"),
             (
-                Modal::discard_invalid("skill", "missing SKILL.md"),
+                Modal::remove(
+                    "skill",
+                    edit::RemovalIdentity::read(std::path::Path::new("skill")).unwrap(),
+                ),
+                "Remove",
+            ),
+            (
+                Modal::discard_invalid(
+                    "skill",
+                    "missing SKILL.md",
+                    edit::RemovalIdentity::read(std::path::Path::new("skill")).unwrap(),
+                ),
                 "Delete",
             ),
             (

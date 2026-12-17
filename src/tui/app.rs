@@ -61,6 +61,10 @@ mod verification_tests;
 mod library_view_tests;
 
 #[cfg(test)]
+#[path = "removal_confirmation_tests.rs"]
+mod removal_confirmation_tests;
+
+#[cfg(test)]
 #[path = "terminal_acceptance_tests.rs"]
 mod terminal_acceptance_tests;
 

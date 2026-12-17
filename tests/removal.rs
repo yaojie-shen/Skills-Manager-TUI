@@ -5,6 +5,9 @@
 //! Failures are produced by taking write permission off one directory. A user
 //! who ignores permission bits (root) cannot be refused that way, so each test
 //! returns early when the refusal does not take effect.
+//!
+//! The second half covers removals that waited for a confirmation: they must
+//! remove what was confirmed and nothing that took its place in the meantime.
 
 mod common;
 
@@ -400,4 +403,166 @@ fn removal_unlinks_and_clears_every_reference() {
         log.iter()
             .any(|entry| entry.starts_with("removed directory "))
     );
+}
+
+/// Put different content at the skill's path, keeping the original alive
+/// elsewhere so the replacement cannot be handed its inode number.
+fn replace(fx: &Fixture, key: &str) -> PathBuf {
+    let path = fx.ws.skill_path(key);
+    std::fs::rename(&path, fx.ws.root.join("moved-away")).unwrap();
+    fx.skill(key);
+    std::fs::write(path.join("kept.txt"), "kept").unwrap();
+    path
+}
+
+fn remove_confirmed(
+    fx: &Fixture,
+    key: &str,
+    confirmed: &edit::RemovalIdentity,
+) -> anyhow::Result<Vec<String>> {
+    edit::remove_confirmed(&fx.ws, &fx.ws.scan_for_links().unwrap(), key, confirmed)
+}
+
+const CHANGED: &str = "demo changed since it was confirmed; review and retry";
+
+#[test]
+fn confirmed_removal_refuses_a_replaced_directory_before_touching_anything() {
+    let fx = Fixture::new("removal-replaced");
+    fx.skill("demo");
+    fx.group("demo");
+    let link = fx.deploy("demo");
+    let confirmed = edit::RemovalIdentity::read(&fx.ws.skill_path("demo")).unwrap();
+
+    let path = replace(&fx, "demo");
+    let error = remove_confirmed(&fx, "demo", &confirmed).unwrap_err();
+
+    assert_eq!(error.to_string(), CHANGED);
+    assert_eq!(
+        std::fs::read_to_string(path.join("kept.txt")).unwrap(),
+        "kept"
+    );
+    assert_eq!(std::fs::read_link(&link).unwrap(), path);
+    assert_eq!(fx.tags("demo"), ["work"]);
+    assert!(fx.in_preset("demo"));
+}
+
+#[test]
+fn confirmed_removal_refuses_a_directory_recreated_under_the_same_name() {
+    let fx = Fixture::new("removal-recreated");
+    let path = fx.skill("demo");
+    let confirmed = edit::RemovalIdentity::read(&path).unwrap();
+
+    // Deleting first frees the inode number, which some filesystems hand to
+    // the very next directory. The identity keeps the confirmed directory
+    // open, so its number stays taken until the identity is dropped.
+    std::fs::remove_dir_all(&path).unwrap();
+    fx.skill("demo");
+    std::fs::write(path.join("kept.txt"), "kept").unwrap();
+
+    let error = remove_confirmed(&fx, "demo", &confirmed).unwrap_err();
+
+    assert_eq!(error.to_string(), CHANGED);
+    assert_eq!(
+        std::fs::read_to_string(path.join("kept.txt")).unwrap(),
+        "kept"
+    );
+}
+
+#[test]
+fn confirmed_removal_refuses_a_directory_that_replaced_a_linked_skill() {
+    let fx = Fixture::new("removal-link-replaced");
+    let (_outside, path) = fx.linked_skill();
+    let confirmed = edit::RemovalIdentity::read(&path).unwrap();
+
+    // A link is not held open, so the directory may get its inode number;
+    // it is still told apart, as a directory where a link was confirmed.
+    std::fs::remove_file(&path).unwrap();
+    fx.skill("demo");
+    std::fs::write(path.join("kept.txt"), "kept").unwrap();
+
+    let error = remove_confirmed(&fx, "demo", &confirmed).unwrap_err();
+
+    assert_eq!(error.to_string(), CHANGED);
+    assert_eq!(
+        std::fs::read_to_string(path.join("kept.txt")).unwrap(),
+        "kept"
+    );
+}
+
+#[test]
+fn confirmed_removal_refuses_a_link_target_moved_into_the_place_of_its_link() {
+    let fx = Fixture::new("removal-link-target-moved");
+    let (outside, path) = fx.linked_skill();
+    let confirmed = edit::RemovalIdentity::read(&path).unwrap();
+
+    // The link was confirmed, and removing a link deletes no content. The
+    // directory it led to is content: it must not pass for the link just
+    // because the link resolved to it.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&outside, &path).unwrap();
+
+    let error = remove_confirmed(&fx, "demo", &confirmed).unwrap_err();
+
+    assert_eq!(error.to_string(), CHANGED);
+    assert!(path.join("SKILL.md").is_file());
+}
+
+/// The names of the entries in `dir`.
+fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn confirmed_removal_accepts_edits_inside_the_directory() {
+    let fx = Fixture::new("removal-edited");
+    let library = names(&fx.ws.root);
+    let path = fx.skill("demo");
+    let link = fx.deploy("demo");
+    let confirmed = edit::RemovalIdentity::read(&path).unwrap();
+
+    std::fs::write(path.join("SKILL.md"), "---\nname: demo\n---\nEdited\n").unwrap();
+    std::fs::write(path.join("notes.txt"), "added").unwrap();
+    // An editor's atomic save: a new file renamed over the old one.
+    std::fs::write(path.join("SKILL.md.new"), "---\nname: demo\n---\nSaved\n").unwrap();
+    std::fs::rename(path.join("SKILL.md.new"), path.join("SKILL.md")).unwrap();
+
+    remove_confirmed(&fx, "demo", &confirmed).unwrap();
+    // The identity still holds the removed directory open at this point, and
+    // that must not keep anything of it in the Library.
+    assert_eq!(names(&fx.ws.root), library);
+    assert!(std::fs::symlink_metadata(&link).is_err());
+}
+
+#[test]
+fn confirmed_removal_of_a_missing_record_spares_a_directory_that_appeared() {
+    let fx = Fixture::new("removal-appeared");
+    fx.group("demo");
+    assert_eq!(fx.status("demo"), Some(SkillStatus::Missing));
+    let path = fx.ws.skill_path("demo");
+    let confirmed = edit::RemovalIdentity::read(&path).unwrap();
+
+    fx.skill("demo");
+    let error = remove_confirmed(&fx, "demo", &confirmed).unwrap_err();
+
+    assert_eq!(error.to_string(), CHANGED);
+    assert!(path.join("SKILL.md").is_file());
+    assert_eq!(fx.tags("demo"), ["work"]);
+}
+
+#[test]
+fn confirmed_removal_clears_a_record_that_is_still_missing() {
+    let fx = Fixture::new("removal-missing");
+    fx.group("demo");
+    let confirmed = edit::RemovalIdentity::read(&fx.ws.skill_path("demo")).unwrap();
+
+    remove_confirmed(&fx, "demo", &confirmed).unwrap();
+
+    assert!(fx.tags("demo").is_empty());
+    assert!(!fx.in_preset("demo"));
+    assert_eq!(fx.status("demo"), None);
 }
