@@ -1,4 +1,5 @@
 //! Batch deployment must preserve conflict choices and fresh filesystem checks.
+mod common;
 
 use skills::Workspace;
 use skills::config::{AgentConfig, Config};

@@ -1,5 +1,6 @@
 //! Taking metadata writes back: tags, notes and preset membership, against a
 //! tree that may have moved on in between.
+mod common;
 
 use skills::Workspace;
 use skills::config::{AgentConfig, Config};

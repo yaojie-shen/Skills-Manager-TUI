@@ -1,3 +1,4 @@
+mod common;
 use skills::config::Config;
 use skills::meta::Source;
 use skills::ops::DownloadDir;

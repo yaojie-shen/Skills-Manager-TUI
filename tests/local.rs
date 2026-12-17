@@ -1,4 +1,5 @@
 //! Project scope must never fall back to home directories or treat source skills as copies.
+mod common;
 use skills::{Workspace, config::Config, ops::deploy, reconcile::AgentDirMode};
 use std::{
     path::{Path, PathBuf},

@@ -1,4 +1,5 @@
 //! Both front ends resolve the same reviewed conflicts, with explicit CLI choices.
+mod common;
 use skills::{Workspace, config::Config, ops::DownloadDir};
 
 #[test]

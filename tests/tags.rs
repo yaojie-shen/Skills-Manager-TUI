@@ -1,6 +1,7 @@
 //! Managing tags as things in their own right: merging one into another,
 //! and giving a tag a colour in `config.toml` without disturbing the rest of
 //! the file.
+mod common;
 
 use skills::Workspace;
 use skills::config::{AgentConfig, Config, TagConfig};

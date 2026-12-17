@@ -1,4 +1,5 @@
 //! End-to-end flow over a temporary skills root with fake agent directories.
+mod common;
 
 use skills::Workspace;
 use skills::config::{AgentConfig, Config};

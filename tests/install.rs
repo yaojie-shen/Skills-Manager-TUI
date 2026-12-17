@@ -1,5 +1,6 @@
 //! Installing from a repository: subdirectory installs, the several-skills
 //! question, name clashes, and the clean update path.
+mod common;
 
 use skills::Workspace;
 use skills::config::Config;

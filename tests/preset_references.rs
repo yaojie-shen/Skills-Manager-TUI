@@ -1,3 +1,4 @@
+mod common;
 use skills::Workspace;
 use skills::config::{AgentConfig, Config, TagConfig};
 use skills::history::{self, Intent, Plan};

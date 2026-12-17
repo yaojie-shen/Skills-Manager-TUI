@@ -26,6 +26,8 @@ pub(crate) mod schema;
 pub mod search;
 pub mod skill;
 pub mod tag;
+#[cfg(test)]
+mod test_home;
 pub mod util;
 pub mod warnings;
 

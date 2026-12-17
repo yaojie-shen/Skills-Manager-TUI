@@ -1,3 +1,4 @@
+mod common;
 use skills::{Workspace, migration};
 use std::{
     collections::BTreeMap,

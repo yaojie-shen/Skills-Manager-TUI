@@ -1,4 +1,6 @@
 mod cli;
+#[cfg(test)]
+mod test_home;
 mod tui;
 
 use clap::Parser;

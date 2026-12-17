@@ -1,4 +1,5 @@
 //! CLI browsing uses the TUI inventory policy; verification remains explicit.
+mod common;
 use skills::{
     Workspace,
     config::Config,

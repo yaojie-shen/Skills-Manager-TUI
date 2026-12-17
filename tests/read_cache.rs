@@ -1,4 +1,5 @@
 //! Cache correctness and actual loader counts on disposable roots.
+mod common;
 use skills::{
     Workspace,
     config::{AgentConfig, Config},
