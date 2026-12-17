@@ -17,22 +17,23 @@ See the [user guide](site/src/content/docs/guide/index.md) or [deployment guide]
 
 ## Install
 
- For macOS and Linux:
+For macOS and Linux:
 
 ```sh
 curl -fsSL https://github.com/yaojie-shen/Skills-Manager-TUI/raw/main/install.sh | sh
 ```
 
- Archlinux (AUR, following tagged releases)
+Prebuilt binaries are available for macOS and Linux on arm64 and x86_64. This command downloads and runs [install.sh](install.sh). Review the script before running it if required by your environment. See [installation](site/src/content/docs/guide/installation.md) for prerequisites and alternatives.
+
+Arch Linux (AUR, following tagged releases):
 
 ```sh
 git clone https://aur.archlinux.org/skills-manager-tui
 cd skills-manager-tui
 makepkg -si
 ```
-This will sync dependencies, build from source, and install with pacman -U. You may also use an AUR helper (such as yay, paru, aurutils) but these are not officially supported by Archlinux.
 
-Prebuilt binaries are available for macOS and Linux on arm64 and x86_64. This command downloads and runs [install.sh](install.sh). Review the script before running it if required by your environment. See [installation](site/src/content/docs/guide/installation.md) for prerequisites and alternatives.
+This will sync dependencies, build from source, and install with `pacman -U`. You may also use an AUR helper (such as yay, paru, aurutils) but these are not officially supported by Arch Linux.
 
 ## Create your Library
 
