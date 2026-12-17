@@ -41,7 +41,7 @@ fn retry_executable_busy<T>(mut open: impl FnMut() -> anyhow::Result<T>) -> T {
 fn pty_fixture() -> (skills::ops::DownloadDir, Session) {
     let dir = skills::ops::DownloadDir::new("terminal PTY spaces").unwrap();
     let script = dir.path().join("controlled shell");
-    std::fs::write(&script, "#!/bin/sh\nunset ENV BASH_ENV\nHOME=\"$PWD\"; export HOME\nPS1='TEST> '; export PS1\nBASH_SILENCE_DEPRECATION_WARNING=1; export BASH_SILENCE_DEPRECATION_WARNING\necho $$ > shell-pid\nexec /bin/sh\n").unwrap();
+    std::fs::write(&script, "#!/bin/sh\necho $$ > shell-pid\nexec /usr/bin/env -i PATH=\"$PATH\" HOME=\"$PWD\" TERM=\"$TERM\" HISTFILE=/dev/null PS1='TEST> ' BASH_SILENCE_DEPRECATION_WARNING=1 /bin/sh\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     let (tx, _) = std::sync::mpsc::channel();
     let session = retry_executable_busy(|| {
@@ -103,6 +103,21 @@ impl Drop for Cleanup {
             }
         }
     }
+}
+
+#[test]
+fn terminal_acceptance_fixture_shells_get_a_fixed_environment() {
+    let (dir, _session) = pty_fixture();
+    super::terminal_app_tests::assert_fixed_environment(
+        dir.path().join("controlled shell").as_os_str(),
+        dir.path(),
+    );
+    let (root, mut app, _rx) = fixture();
+    app_shell(&mut app, root.path());
+    super::terminal_app_tests::assert_fixed_environment(
+        app.terminal_shell.as_deref().unwrap(),
+        &root.path().join("skill with spaces"),
+    );
 }
 
 #[test]
@@ -578,7 +593,7 @@ fn service_until(
 
 fn app_shell(app: &mut App, root: &std::path::Path) {
     let script = root.join("controlled shell");
-    std::fs::write(&script, "#!/bin/sh\nunset ENV BASH_ENV\nHOME=\"$PWD\"; export HOME\nPS1='TEST> '; export PS1\nexec /bin/sh\n").unwrap();
+    std::fs::write(&script, "#!/bin/sh\nexec /usr/bin/env -i PATH=\"$PATH\" HOME=\"$PWD\" TERM=\"$TERM\" HISTFILE=/dev/null PS1='TEST> ' BASH_SILENCE_DEPRECATION_WARNING=1 /bin/sh\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
     app.terminal_shell = Some(script.clone().into_os_string());
     draw_app(app);

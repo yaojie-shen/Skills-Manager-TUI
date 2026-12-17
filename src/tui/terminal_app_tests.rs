@@ -29,10 +29,71 @@ fn fixture() -> (
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     let program = root.path().join("test shell");
-    std::fs::write(&program, "#!/bin/sh\nunset ENV BASH_ENV\nHOME=\"$PWD\"; export HOME\nPS1='APP> '; export PS1\nBASH_SILENCE_DEPRECATION_WARNING=1; export BASH_SILENCE_DEPRECATION_WARNING\nexec /bin/sh\n").unwrap();
+    // Nothing of the caller's environment reaches the interactive shell: no HISTFILE,
+    // ENV, PROMPT_COMMAND or readline settings; history goes to /dev/null.
+    std::fs::write(&program, "#!/bin/sh\nexec /usr/bin/env -i PATH=\"$PATH\" HOME=\"$PWD\" TERM=\"$TERM\" HISTFILE=/dev/null PS1='APP> ' BASH_SILENCE_DEPRECATION_WARNING=1 /bin/sh\n").unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     app.terminal_shell = Some(program.into_os_string());
     (root, app, rx)
+}
+/// Run a fixture shell script without a terminal while a marker, HISTFILE, ENV,
+/// BASH_ENV and PROMPT_COMMAND are exported to it, and check that the shell it
+/// starts receives none of them and keeps no history. A shell may export
+/// variables of its own, so only the exported value is looked for.
+pub(super) fn assert_fixed_environment(program: &std::ffi::OsStr, cwd: &std::path::Path) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    // The file does not exist; the path only has to be recognisable.
+    let exported = cwd.join("exported by the caller");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut child = loop {
+        match Command::new(program)
+            .current_dir(cwd)
+            .env("SKILLS_TEST_EXPORTED", &exported)
+            .env("HISTFILE", &exported)
+            .env("ENV", &exported)
+            .env("BASH_ENV", &exported)
+            .env("PROMPT_COMMAND", &exported)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("fixture shell spawn failed: {error}"),
+        }
+    };
+    child.stdin.take().unwrap().write_all(b"env\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let output = String::from_utf8_lossy(&output.stdout);
+    let received: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(_, value)| std::path::Path::new(value) == exported)
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        received.is_empty(),
+        "exported variables reached the shell: {received:?}"
+    );
+    assert!(
+        output.lines().any(|line| line == "HISTFILE=/dev/null"),
+        "shell history must go nowhere:\n{output}"
+    );
+}
+#[test]
+fn fixture_shell_gets_a_fixed_environment() {
+    let (root, app, _rx) = fixture();
+    assert_fixed_environment(
+        app.terminal_shell.as_deref().unwrap(),
+        &root.path().join("sample"),
+    );
 }
 // App reports spawn errors as toasts. Use the fallible constructor for successful
 // fixtures so only ETXTBSY is retried, never a different failure hidden by a toast.
@@ -181,9 +242,10 @@ fn prompt_consumes_paste_and_refresh_waits_for_tasks() {
 #[test]
 fn skill_actions_open_terminal_through_app_and_close_refreshes() {
     let (_root, mut app, _rx) = fixture();
-    // The system binary cannot race a freshly written script. No shell output
-    // is needed: this test exercises App/menu routing and immediate lifecycle.
-    app.terminal_shell = Some("/bin/sh".into());
+    // A system binary cannot race a freshly written script. No shell is needed:
+    // this test exercises App/menu routing and immediate lifecycle, and `cat`
+    // reads no startup file and writes no history.
+    app.terminal_shell = Some("cat".into());
     let ctx = Ctx {
         ws: &app.ws,
         snap: &app.snap,
