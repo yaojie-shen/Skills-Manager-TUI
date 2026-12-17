@@ -11,7 +11,7 @@ pub mod sync;
 pub mod targets;
 pub mod update;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 /// Which durable area an operation mutates.
@@ -93,7 +93,8 @@ impl Drop for DownloadDir {
 /// Staging area on the same filesystem as the root so directory swaps are atomic renames.
 pub fn staging_dir(root: &Path) -> Result<PathBuf> {
     let dir = crate::paths::meta_dir(root).join(".staging");
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("creating staging directory {}", dir.display()))?;
     Ok(dir)
 }
 
@@ -101,7 +102,8 @@ pub fn fresh_staging(root: &Path, label: &str) -> Result<PathBuf> {
     let base = staging_dir(root)?;
     let p = base.join(format!("{label}-{}-{}", std::process::id(), nanos()));
     if p.exists() {
-        std::fs::remove_dir_all(&p)?;
+        std::fs::remove_dir_all(&p)
+            .with_context(|| format!("clearing staging path {}", p.display()))?;
     }
     Ok(p)
 }

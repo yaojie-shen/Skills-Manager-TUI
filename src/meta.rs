@@ -305,7 +305,8 @@ impl MetaStore {
     /// support, metadata writes continue without the lock and concurrent writers are not
     /// coordinated.
     pub(crate) fn lock(&self) -> Result<Option<std::fs::File>> {
-        std::fs::create_dir_all(&self.dir)?;
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating metadata directory {}", self.dir.display()))?;
         let Ok(file) = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)

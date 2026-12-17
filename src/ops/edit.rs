@@ -204,8 +204,11 @@ pub fn rename(ws: &Workspace, snap: &Snapshot, old: &str, new: &str) -> Result<V
         .collect();
     let unlink = deploy::plan_undeploy(ws, snap, &[old.to_string()], &agents)?;
     deploy::apply(&unlink)?;
-    std::fs::create_dir_all(to.parent().context("missing parent")?)?;
-    std::fs::rename(&from, &to).with_context(|| format!("renaming {old} -> {new}"))?;
+    let parent = to.parent().context("missing parent")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating skill directory {}", parent.display()))?;
+    std::fs::rename(&from, &to)
+        .with_context(|| format!("renaming {} to {}", from.display(), to.display()))?;
     log.push(format!("renamed directory {old} -> {new}"));
     Config::rename_tag_skill(&ws.root, old, Some(new))?;
     ws.meta.rename(old, new)?;

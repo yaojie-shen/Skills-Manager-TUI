@@ -30,7 +30,7 @@ pub fn display_safe(text: &str) -> Cow<'_, str> {
 /// Write `data` to `path` via a temporary file in the same directory and an atomic rename.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("path has no parent")?;
-    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -44,19 +44,21 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 
 /// Recursively copy a directory. Symlinks are recreated as symlinks.
 pub fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
+    std::fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    let reading = || format!("reading {}", src.display());
+    for entry in std::fs::read_dir(src).with_context(reading)? {
+        let entry = entry.with_context(reading)?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        let ft = entry.file_type()?;
+        let copying = || format!("copying {} to {}", from.display(), to.display());
+        let ft = entry.file_type().with_context(copying)?;
         if ft.is_symlink() {
-            let target = std::fs::read_link(&from)?;
-            std::os::unix::fs::symlink(target, &to)?;
+            let target = std::fs::read_link(&from).with_context(copying)?;
+            std::os::unix::fs::symlink(target, &to).with_context(copying)?;
         } else if ft.is_dir() {
             copy_dir(&from, &to)?;
         } else {
-            std::fs::copy(&from, &to)?;
+            std::fs::copy(&from, &to).with_context(copying)?;
         }
     }
     Ok(())

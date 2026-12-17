@@ -1151,14 +1151,17 @@ impl FileGuard {
                         .and_then(|_| file.sync_all())
                     {
                         let _ = std::fs::remove_file(&path);
-                        return Err(error).context("initialize Skills coordination lock");
+                        return Err(error).with_context(|| {
+                            format!("initializing Skills coordination lock {}", path.display())
+                        });
                     }
                     return Ok(Self(Some((path, owner))));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     if attempt == 0 && stale_lock(&path) {
-                        std::fs::remove_file(&path)
-                            .context("remove stale Skills coordination lock")?;
+                        std::fs::remove_file(&path).with_context(|| {
+                            format!("removing stale Skills coordination lock {}", path.display())
+                        })?;
                         continue;
                     }
                     let owner = std::fs::read_to_string(&path)
@@ -1168,7 +1171,11 @@ impl FileGuard {
                         .unwrap_or_default();
                     return Err(CoordinationBusy(owner).into());
                 }
-                Err(error) => return Err(error).context("create Skills coordination lock"),
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("creating Skills coordination lock {}", path.display())
+                    });
+                }
             }
         }
         unreachable!()

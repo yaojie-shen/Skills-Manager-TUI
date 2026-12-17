@@ -347,7 +347,8 @@ impl<G: Group> GroupStore<G> {
                 entry.group.name()
             );
         }
-        std::fs::create_dir_all(&self.dir)?;
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating {} directory {}", G::KIND, self.dir.display()))?;
         let sources: BTreeSet<_> = before.iter().map(|e| e.path.clone()).collect();
         let physical: Vec<_> = std::fs::read_dir(&self.dir)?
             .map(|e| e.map(|e| e.path()))
