@@ -7,6 +7,15 @@ fn fixture() -> (
     App,
     std::sync::mpsc::Receiver<Msg>,
 ) {
+    fixture_with("/bin/sh")
+}
+fn fixture_with(
+    shell: &str,
+) -> (
+    skills::ops::DownloadDir,
+    App,
+    std::sync::mpsc::Receiver<Msg>,
+) {
     let root = skills::ops::DownloadDir::new("terminal app spaces").unwrap();
     Config {
         agents: vec![],
@@ -31,7 +40,7 @@ fn fixture() -> (
     let program = root.path().join("test shell");
     // Nothing of the caller's environment reaches the interactive shell: no HISTFILE,
     // ENV, PROMPT_COMMAND or readline settings; history goes to /dev/null.
-    std::fs::write(&program, "#!/bin/sh\nexec /usr/bin/env -i PATH=\"$PATH\" HOME=\"$PWD\" TERM=\"$TERM\" HISTFILE=/dev/null PS1='APP> ' BASH_SILENCE_DEPRECATION_WARNING=1 /bin/sh\n").unwrap();
+    std::fs::write(&program, format!("#!/bin/sh\nexec /usr/bin/env -i PATH=\"$PATH\" HOME=\"$PWD\" TERM=\"$TERM\" HISTFILE=/dev/null PS1='APP> ' BASH_SILENCE_DEPRECATION_WARNING=1 {shell}\n")).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
     app.terminal_shell = Some(program.into_os_string());
     (root, app, rx)
@@ -152,7 +161,23 @@ fn until(
 }
 #[test]
 fn popup_owns_input_resizes_and_refreshes_after_exit() {
-    let (_root, mut app, rx) = fixture();
+    popup_round_trip("/bin/sh");
+}
+#[test]
+fn popup_submits_pasted_commands_in_bash() {
+    // bash 5 asks for bracketed paste, which the usual /bin/sh (dash) never does.
+    // `--version` runs no startup file.
+    let installed = std::process::Command::new("bash")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if installed {
+        popup_round_trip("bash --norc --noprofile");
+    }
+}
+fn popup_round_trip(shell: &str) {
+    let (_root, mut app, rx) = fixture_with(shell);
     draw(&mut app, 120, 35);
     open_fixture_terminal(&mut app);
     assert!(app.task_ui_blocked());
@@ -188,13 +213,20 @@ fn popup_owns_input_resizes_and_refreshes_after_exit() {
             .as_ref()
             .is_some_and(|t| t.parser.screen().contents().contains("APP> "))
     });
-    app.handle(Msg::Paste("\nprintf '\\033[2JREADY\\n'\n".into()));
+    // A shell with bracketed paste (bash 5, zsh) holds pasted newlines until
+    // Enter, so every command is pasted as one line and submitted with a key.
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    app.handle(Msg::Paste("printf '\\033[2JREADY\\n'".into()));
+    app.handle(Msg::Key(enter));
+    // The cleared screen no longer shows the echoed command, only its output.
     until(&mut app, &rx, |a| {
-        a.terminal
-            .as_ref()
-            .is_some_and(|t| t.parser.screen().contents().contains("READY"))
+        a.terminal.as_ref().is_some_and(|t| {
+            let screen = t.parser.screen().contents();
+            screen.contains("READY") && !screen.contains("printf")
+        })
     });
-    app.handle(Msg::Paste("mkdir ../created; printf '%s\\n' '---' 'name: created' 'description: Created' '---' > ../created/SKILL.md\nexit 3\n".into()));
+    app.handle(Msg::Paste("mkdir ../created; printf '%s\\n' '---' 'name: created' 'description: Created' '---' > ../created/SKILL.md; exit 3".into()));
+    app.handle(Msg::Key(enter));
     until(&mut app, &rx, |a| a.terminal.is_none());
     // Check the short-lived toast before a loaded worker finishes the scan.
     assert!(draw(&mut app, 140, 35).contains("Shell exited with status 3"));
