@@ -960,6 +960,241 @@ fn deploy_dry_run_preflights_destinations_without_resolving_batch_name_choices()
     assert!(!f.agent_a.join("shared").exists());
 }
 
+/// Open name choices must not hide a destination that no choice can free.
+#[test]
+fn deploy_dry_run_reports_occupied_destination_while_name_choices_are_open() {
+    let f = Fixture::new("cli-deploy-preview-open-choices");
+    f.add_skill("occupied", "foreign destination");
+    f.add_skill("first", "first duplicate");
+    f.add_skill("second", "second duplicate");
+    for key in ["first", "second"] {
+        std::fs::write(
+            f.root.join(key).join("SKILL.md"),
+            format!("---\nname: shared\ndescription: {key}\n---\n# {key}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(&f.agent_a).unwrap();
+    std::fs::write(f.agent_a.join("occupied"), "foreign").unwrap();
+    let batch = ["deploy", "first", "second", "occupied", "--agent", "a"];
+    let choose = ["--choose", "a/shared=skill:first"];
+
+    // The run the preview stands for: the choice is made and applied.
+    let applied = skills_json(&f.root, &[&choose[..], &batch[..]].concat()).unwrap_err();
+    assert!(
+        applied.contains(&format!(
+            "deployment conflict at {}; choose one skill before applying",
+            f.agent_a.join("occupied").display()
+        )),
+        "{applied}"
+    );
+
+    let preview = skills_json(&f.root, &[&batch[..], &["--dry-run"]].concat());
+    assert_eq!(
+        preview.as_ref().err(),
+        Some(&applied),
+        "a preview with open choices must report what blocks every choice"
+    );
+    let preview = skills_json(&f.root, &[&choose[..], &batch[..], &["--dry-run"]].concat());
+    assert_eq!(
+        preview.as_ref().err(),
+        Some(&applied),
+        "a preview with supplied choices must report what blocks them"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.agent_a.join("occupied")).unwrap(),
+        "foreign"
+    );
+    assert_eq!(std::fs::read_dir(&f.agent_a).unwrap().count(), 1);
+
+    // Once the destination is free the same preview lists the choice again.
+    std::fs::remove_file(f.agent_a.join("occupied")).unwrap();
+    let preview = skills_json(&f.root, &[&batch[..], &["--dry-run"]].concat()).unwrap();
+    assert_eq!(preview["choices"][0]["selector"], "a/shared");
+    assert_eq!(preview["actions"].as_array().unwrap().len(), 3);
+    assert_eq!(std::fs::read_dir(&f.agent_a).unwrap().count(), 0);
+}
+
+/// A choice that is open in one agent directory must not hide an occupied
+/// destination in another, and the contested entry itself stays reviewable.
+#[test]
+fn deploy_dry_run_checks_every_agent_while_another_has_open_name_choices() {
+    let f = Fixture::new("cli-deploy-preview-two-agents");
+    f.add_skill("occupied", "foreign destination");
+    let one = f.add_skill("one", "library copy");
+    std::fs::write(
+        one.join("SKILL.md"),
+        "---\nname: shared\ndescription: library copy\n---\n# one\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(f.agent_a.join("owned")).unwrap();
+    std::fs::write(
+        f.agent_a.join("owned/SKILL.md"),
+        "---\nname: shared\ndescription: agent copy\n---\nowned\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&f.agent_b).unwrap();
+
+    // The agent-owned entry alone is a choice, not a failure.
+    let batch = [
+        "deploy",
+        "one",
+        "occupied",
+        "--agent",
+        "a",
+        "--agent",
+        "b",
+        "--dry-run",
+    ];
+    let preview = skills_json(&f.root, &batch).unwrap();
+    assert_eq!(preview["choices"][0]["selector"], "a/shared");
+
+    std::fs::write(f.agent_b.join("occupied"), "foreign").unwrap();
+    let error = skills_json(&f.root, &batch)
+        .map(|report| report["actions"].to_string())
+        .expect_err("an occupied destination in agent b must fail the preview");
+    assert!(
+        error.contains(&format!(
+            "deployment conflict at {}; choose one skill before applying",
+            f.agent_b.join("occupied").display()
+        )),
+        "{error}"
+    );
+    assert!(f.agent_a.join("owned/SKILL.md").exists());
+    assert!(!f.agent_a.join("shared").exists());
+    assert_eq!(std::fs::read_dir(&f.agent_b).unwrap().count(), 1);
+}
+
+/// A skill that waits for a name choice in one agent directory is still
+/// checked in every other directory the batch links it into.
+#[test]
+fn deploy_dry_run_checks_a_contested_skill_where_it_is_not_contested() {
+    let f = Fixture::new("cli-deploy-preview-contested-elsewhere");
+    let one = f.add_skill("one", "library copy");
+    std::fs::write(
+        one.join("SKILL.md"),
+        "---\nname: shared\ndescription: library copy\n---\n# one\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(f.agent_a.join("owned")).unwrap();
+    std::fs::write(
+        f.agent_a.join("owned/SKILL.md"),
+        "---\nname: shared\ndescription: agent copy\n---\nowned\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(&f.agent_b).unwrap();
+    std::fs::write(f.agent_b.join("shared"), "foreign").unwrap();
+    let batch = ["deploy", "one", "--agent", "a", "--agent", "b"];
+
+    let applied = skills_json(
+        &f.root,
+        &[&["--choose", "a/shared=entry:owned"][..], &batch[..]].concat(),
+    )
+    .unwrap_err();
+    assert!(
+        applied.contains(&format!(
+            "deployment conflict at {}; choose one skill before applying",
+            f.agent_b.join("shared").display()
+        )),
+        "{applied}"
+    );
+    let preview = skills_json(&f.root, &[&batch[..], &["--dry-run"]].concat());
+    assert_eq!(preview.as_ref().err(), Some(&applied));
+    assert!(f.agent_a.join("owned/SKILL.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(f.agent_b.join("shared")).unwrap(),
+        "foreign"
+    );
+}
+
+/// A destination that is itself waiting for a name choice is left to that
+/// choice: keeping none of the candidates never links there.
+#[test]
+fn deploy_dry_run_lists_name_choices_when_their_own_destination_is_occupied() {
+    let f = Fixture::new("cli-deploy-preview-contested-destination");
+    f.add_skill("first", "first duplicate");
+    f.add_skill("second", "second duplicate");
+    for key in ["first", "second"] {
+        std::fs::write(
+            f.root.join(key).join("SKILL.md"),
+            format!("---\nname: shared\ndescription: {key}\n---\n# {key}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(&f.agent_a).unwrap();
+    std::fs::write(f.agent_a.join("shared"), "foreign").unwrap();
+    let batch = ["deploy", "first", "second", "--agent", "a"];
+
+    let preview = skills_json(&f.root, &[&batch[..], &["--dry-run"]].concat()).unwrap();
+    assert_eq!(preview["choices"][0]["selector"], "a/shared");
+
+    skills_json(
+        &f.root,
+        &[&["--choose", "a/shared=none"][..], &batch[..]].concat(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.agent_a.join("shared")).unwrap(),
+        "foreign"
+    );
+}
+
+/// `--same-name replace` resolves the name conflict; its preview still has to
+/// fail on a destination the real run cannot use.
+#[test]
+fn deploy_dry_run_preflights_the_plan_resolved_by_same_name_replace() {
+    let f = Fixture::new("cli-deploy-preview-replace");
+    f.add_skill("occupied", "foreign destination");
+    f.add_skill("old", "deployed first");
+    f.add_skill("new", "replacement");
+    for key in ["old", "new"] {
+        std::fs::write(
+            f.root.join(key).join("SKILL.md"),
+            format!("---\nname: shared\ndescription: {key}\n---\n# {key}\n"),
+        )
+        .unwrap();
+    }
+    skills_json(&f.root, &["deploy", "old", "--agent", "a"]).unwrap();
+    let replace = [
+        "--same-name",
+        "replace",
+        "deploy",
+        "new",
+        "occupied",
+        "--agent",
+        "a",
+    ];
+
+    let preview = skills_json(&f.root, &[&replace[..], &["--dry-run"]].concat()).unwrap();
+    let ops: Vec<_> = preview["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|action| action["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(ops, ["unlink", "link", "link"]);
+
+    std::fs::write(f.agent_a.join("occupied"), "foreign").unwrap();
+    let applied = skills_json(&f.root, &replace).unwrap_err();
+    assert!(
+        applied.contains(&format!(
+            "deployment conflict at {}; choose one skill before applying",
+            f.agent_a.join("occupied").display()
+        )),
+        "{applied}"
+    );
+    let preview = skills_json(&f.root, &[&replace[..], &["--dry-run"]].concat());
+    assert_eq!(
+        preview.as_ref().err(),
+        Some(&applied),
+        "a resolved preview must fail where the real run fails"
+    );
+    assert_eq!(
+        link_state(&f.agent_a, "shared").unwrap(),
+        f.root.join("old")
+    );
+}
+
 #[test]
 fn cli_repairs_and_preset_edits_round_trip_as_json() {
     let f = Fixture::new("cli");

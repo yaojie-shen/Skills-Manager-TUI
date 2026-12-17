@@ -1893,6 +1893,23 @@ fn execute_actions(
     let applied = if dry_run {
         if pending.is_none() {
             deploy::preflight(&resolved)?;
+        } else {
+            // Links that take part in a name conflict are left out: a choice
+            // may drop them or remove the entry they collide with, and
+            // --same-name replace unlinks that entry in this same plan, so
+            // their destination cannot be judged here. Every other action
+            // applies whatever is chosen and has to pass now. A blocker at a
+            // contested destination itself is therefore reported only by the
+            // real run.
+            let settled: Vec<_> = resolved
+                .iter()
+                .filter(|action| {
+                    !matches!(action, Action::Link { agent, skill, .. }
+                        if conflicts.iter().any(|c| &c.agent == agent && &c.skill == skill))
+                })
+                .cloned()
+                .collect();
+            deploy::preflight(&settled)?;
         }
         0
     } else {
