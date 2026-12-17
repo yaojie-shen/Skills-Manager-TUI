@@ -56,13 +56,13 @@ fn run_case(
     case: &str,
     local: bool,
 ) -> (
+    skills::ops::DownloadDir,
     PathBuf,
     anyhow::Result<Workspace>,
     BTreeMap<PathBuf, Vec<u8>>,
 ) {
     let temp = skills::ops::DownloadDir::new(&format!("migration-fixture-{case}-{local}")).unwrap();
     let owned = temp.path().to_path_buf();
-    std::mem::forget(temp);
     let input = fixtures().join(case).join("input");
     let root = if local {
         let project = owned.join("project");
@@ -83,7 +83,7 @@ fn run_case(
     } else {
         Workspace::open(&root)
     };
-    (root, result, before)
+    (temp, root, result, before)
 }
 
 /// Opening an already-migrated Home again must change nothing and report nothing.
@@ -115,7 +115,7 @@ fn fixture_matrix_matches_global_and_local_results() {
     ] {
         let mut outcomes = Vec::new();
         for local in [false, true] {
-            let (root, result, before) = run_case(case, local);
+            let (_temp, root, result, before) = run_case(case, local);
             if matches!(case, "v2-future" | "v0-duplicate-tags-conflict") {
                 let expected =
                     fs::read_to_string(fixtures().join(case).join("expected-error")).unwrap();
@@ -186,7 +186,7 @@ fn expected_fixture_trees_are_fixed_points() {
 
 #[test]
 fn declare_only_skips_a_busy_library_guard() {
-    let (root, _, _) = run_case("v0-current-docs-undeclared", false);
+    let (_temp, root, _, _) = run_case("v0-current-docs-undeclared", false);
     fs::remove_file(root.join(".skills-meta/format.toml")).unwrap();
     fs::create_dir_all(root.join(".git")).unwrap();
     fs::write(
@@ -200,7 +200,7 @@ fn declare_only_skips_a_busy_library_guard() {
 
 #[test]
 fn restoring_backup_and_removing_declaration_reruns_detection() {
-    let (root, first, _) = run_case("v0-released-v0.1.2", false);
+    let (_temp, root, first, _) = run_case("v0-released-v0.1.2", false);
     let first = first.unwrap();
     let expected = tree(&root);
     let backup = first.migration.unwrap().backup_dir;
@@ -212,7 +212,7 @@ fn restoring_backup_and_removing_declaration_reruns_detection() {
 
 #[test]
 fn legacy_documents_under_a_declaration_point_to_reupgrading() {
-    let (root, first, _) = run_case("v1-current", false);
+    let (_temp, root, first, _) = run_case("v1-current", false);
     first.unwrap();
     let meta = root.join(".skills-meta");
     // A legacy document arriving later, e.g. through root sync from an older build.
@@ -243,7 +243,7 @@ fn legacy_documents_under_a_declaration_point_to_reupgrading() {
 
 #[test]
 fn legacy_config_error_names_the_expected_schema_and_the_file_once() {
-    let (root, first, _) = run_case("v1-current", false);
+    let (_temp, root, first, _) = run_case("v1-current", false);
     first.unwrap();
     let config = root.join(".skills-meta/config.toml");
     fs::write(&config, "schema = 1\n").unwrap();

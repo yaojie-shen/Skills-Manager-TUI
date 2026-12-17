@@ -205,6 +205,7 @@ fn tag_and_preset_first_item_move_up_to_filter_and_down_to_results() {
     assert!(presets.input_focused());
     presets.handle_key(key(KeyCode::Down), &ctx);
     assert!(!presets.input_focused());
+    std::fs::remove_dir_all(&ws.root).unwrap();
 }
 fn fixture(label: &str) -> Workspace {
     let root = std::env::temp_dir().join(format!("skills-panel-{label}-{}", std::process::id()));

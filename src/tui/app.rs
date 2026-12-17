@@ -8858,5 +8858,15 @@ mod root_sync_tests {
             before,
             skills::ops::git(&["rev-parse", "HEAD"], Some(&root)).unwrap()
         );
+        // A status probe may still be in flight; it writes a snapshot under root/.git.
+        // Give it a moment to report, or removing the temporary directory can fail
+        // and leave it behind. The report is not handled: that could start new work.
+        let quiet = Instant::now() + std::time::Duration::from_secs(10);
+        while app.sync.probe_running() {
+            match rx.recv_timeout(quiet.saturating_duration_since(Instant::now())) {
+                Ok(Msg::SyncStatus(..)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
     }
 }

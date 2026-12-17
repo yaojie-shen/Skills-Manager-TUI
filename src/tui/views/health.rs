@@ -2515,7 +2515,9 @@ mod deployment_repair_dialog_tests {
             }]),
         );
         assert_eq!(dialog.staged_plan().unwrap().actions.len(), 1);
-        dialog.key(key(KeyCode::Char(' ')), &test_ctx());
+        with_library(&[], |ctx| {
+            dialog.key(key(KeyCode::Char(' ')), ctx);
+        });
         assert!(dialog.staged_plan().unwrap().actions.is_empty());
     }
 
@@ -2530,8 +2532,9 @@ mod deployment_repair_dialog_tests {
             })
             .collect();
         let mut dialog = RepairDialog::preview(Default::default(), plan(candidates));
-        let ctx = test_ctx();
-        dialog.key(key(KeyCode::Enter), &ctx);
+        with_library(&[], |ctx| {
+            dialog.key(key(KeyCode::Enter), ctx);
+        });
         assert!(dialog.resolve.is_some());
     }
 
@@ -2695,25 +2698,5 @@ mod deployment_repair_dialog_tests {
                 assert!(dialog.staged_plan().unwrap().actions.is_empty());
             },
         );
-    }
-
-    fn test_ctx() -> Ctx<'static> {
-        let tmp = Box::leak(Box::new(
-            skills::ops::DownloadDir::new("repair-dialog").unwrap(),
-        ));
-        let root = tmp.path().join("root");
-        std::fs::create_dir_all(&root).unwrap();
-        skills::config::Config {
-            agents: vec![],
-            ..Default::default()
-        }
-        .save(&root)
-        .unwrap();
-        let ws = Box::leak(Box::new(skills::Workspace::open(&root).unwrap()));
-        let snap = Box::leak(Box::new(ws.scan().unwrap()));
-        let settings = Box::leak(Box::new(crate::tui::settings::RuntimeSettings::new(
-            &ws.config,
-        )));
-        Ctx { ws, snap, settings }
     }
 }
