@@ -971,3 +971,138 @@ fn preset_merge_definition_conflicts_block_membership_changes() {
         );
     }
 }
+
+/// A group document the way a person would leave it: a comment, keys in an
+/// order of their own, and (presets accept one) a key this tool does not know.
+fn written_by_hand(ws: &Workspace, store: &str, name: &str, extra: &str) -> (PathBuf, String) {
+    let dir = ws.root.join(".skills-meta").join(store);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.toml"));
+    let text = format!(
+        "# written by hand\nskills = [\"printer\"] # the one that matters\n{extra}name = \"{name}\"\nschema = 1\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    (path, text)
+}
+
+fn tag_write(
+    ws: &Workspace,
+    log: &mut History,
+    write: impl FnOnce(&Workspace) -> anyhow::Result<usize>,
+) {
+    let (_, intent) = history::tag_edit(ws, |ws| write(ws).map(|_| String::new())).unwrap();
+    log.record(intent.expect("a tag step"));
+}
+
+#[test]
+fn undoing_a_preset_delete_restores_the_document_as_written() {
+    let fx = Fixture::new("preset-delete-document");
+    let ws = fx.ws();
+    let mut log = History::default();
+    let (path, text) = written_by_hand(&ws, "presets", "daily", "owner = \"me\"\n");
+
+    let (_, intent) = history::preset_delete(&ws, "daily").unwrap();
+    log.record(intent.unwrap());
+    assert!(!path.exists());
+
+    step(&ws, &mut log, true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+    // Redo deletes it again and a second undo brings the same document back.
+    step(&ws, &mut log, false);
+    assert!(!path.exists());
+    step(&ws, &mut log, true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn undoing_a_tag_delete_restores_the_document_as_written() {
+    let fx = Fixture::new("tag-delete-document");
+    let ws = fx.ws();
+    let mut log = History::default();
+    let (path, text) = written_by_hand(&ws, "tags", "work", "");
+
+    tag_write(&ws, &mut log, |ws| edit::tag_delete(ws, "work"));
+    assert!(!path.exists());
+
+    step(&ws, &mut log, true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(tags(&ws, "printer"), ["work"]);
+
+    step(&ws, &mut log, false);
+    assert!(!path.exists());
+    step(&ws, &mut log, true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+#[test]
+fn undoing_a_preset_merge_restores_the_source_document_as_written() {
+    let fx = Fixture::new("preset-merge-document");
+    let ws = fx.ws();
+    let mut log = History::default();
+    let (path, text) = written_by_hand(&ws, "presets", "source", "owner = \"me\"\n");
+    ws.presets
+        .save(&Preset {
+            name: "target".into(),
+            skills: vec!["bicycle".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let (_, intent) = history::preset_merge(&ws, "source", "target").unwrap();
+    log.record(intent.unwrap());
+    assert!(!path.exists());
+
+    step(&ws, &mut log, true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(
+        ws.presets.load("target").unwrap().unwrap().skills,
+        ["bicycle"]
+    );
+}
+
+#[test]
+fn undoing_a_tag_merge_restores_the_source_document_as_written() {
+    let fx = Fixture::new("tag-merge-document");
+    let ws = fx.ws();
+    let mut log = History::default();
+    let (path, text) = written_by_hand(&ws, "tags", "source", "");
+    let mut setup = History::default();
+    tag_set(&ws, &mut setup, "bicycle", &["target"]);
+
+    tag_write(&ws, &mut log, |ws| edit::tag_merge(ws, "source", "target"));
+    assert!(!path.exists());
+    assert_eq!(tags(&ws, "printer"), ["target"]);
+
+    step(&ws, &mut log, true);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(tags(&ws, "printer"), ["source"]);
+    assert_eq!(tags(&ws, "bicycle"), ["target"]);
+}
+
+#[test]
+fn undoing_a_delete_leaves_a_definition_created_since_alone() {
+    // Restoring a document must still refuse to write over a definition that
+    // someone created under the same name in between.
+    let fx = Fixture::new("preset-delete-conflict");
+    let ws = fx.ws();
+    let mut log = History::default();
+    written_by_hand(&ws, "presets", "daily", "");
+    let (_, intent) = history::preset_delete(&ws, "daily").unwrap();
+    log.record(intent.unwrap());
+    ws.presets
+        .save(&Preset {
+            name: "daily".into(),
+            skills: vec!["bicycle".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let message = step(&ws, &mut log, true);
+
+    assert!(message.contains("changed since"), "{message}");
+    assert_eq!(
+        ws.presets.load("daily").unwrap().unwrap().skills,
+        ["bicycle"]
+    );
+}

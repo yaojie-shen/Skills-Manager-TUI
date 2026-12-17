@@ -29,6 +29,11 @@
 //! step wrote, and anything else means someone edited it since, so it is left
 //! alone.
 //!
+//! A tag or preset that a step deletes, or merges away, is recorded with the
+//! document it had, bytes and all. Its fields alone would bring back the
+//! definition but not the comments, the key order or (in a preset) the keys
+//! this tool does not know, and those were the user's too.
+//!
 //! The history lives only as long as the process. Replaying an intent against a
 //! tree that git or another session has moved on is not something a stored log
 //! could make safe, and this tool keeps no database.
@@ -220,13 +225,19 @@ pub enum MetaChange {
     /// target's entry "back" would steal it.
     TagEntry { from: String, to: String },
     /// Restore a deleted definition even when it contained no skills.
+    /// `document` is the file the definition was removed with, so restoring
+    /// it brings back hand-written comments and key order as well.
     TagExistence {
         tag: crate::config::TagConfig,
+        document: Vec<u8>,
         present: bool,
     },
     /// Creation/removal with a snapshot to protect subsequent external edits.
+    /// `document` is the file as created or as removed; a preset document may
+    /// also hold keys this tool does not know, and they come back with it.
     PresetExistence {
         preset: crate::preset::Preset,
+        document: Vec<u8>,
         present: bool,
     },
     /// Members of one preset.
@@ -267,8 +278,13 @@ impl MetaChange {
                 removed: added,
             },
             MetaChange::TagEntry { from, to } => MetaChange::TagEntry { from: to, to: from },
-            MetaChange::TagExistence { tag, present } => MetaChange::TagExistence {
+            MetaChange::TagExistence {
                 tag,
+                document,
+                present,
+            } => MetaChange::TagExistence {
+                tag,
+                document,
                 present: !present,
             },
             MetaChange::Note {
@@ -289,8 +305,13 @@ impl MetaChange {
                 before: after,
                 after: before,
             },
-            MetaChange::PresetExistence { preset, present } => MetaChange::PresetExistence {
+            MetaChange::PresetExistence {
                 preset,
+                document,
+                present,
+            } => MetaChange::PresetExistence {
+                preset,
+                document,
                 present: !present,
             },
             MetaChange::Preset {
@@ -332,7 +353,7 @@ impl MetaChange {
             MetaChange::TagEntry { from, to } => {
                 format!("move the [[tags]] entry {from} to {to}")
             }
-            MetaChange::TagExistence { tag, present } => format!(
+            MetaChange::TagExistence { tag, present, .. } => format!(
                 "{} tag {}",
                 if *present { "restore" } else { "remove" },
                 tag.name
@@ -345,7 +366,9 @@ impl MetaChange {
                 Some(s) => format!("set the source of {skill} to {}", s.summary()),
                 None => format!("clear the source of {skill}"),
             },
-            MetaChange::PresetExistence { preset, present } => format!(
+            MetaChange::PresetExistence {
+                preset, present, ..
+            } => format!(
                 "{} preset {}",
                 if *present { "create" } else { "remove" },
                 preset.name
@@ -403,7 +426,7 @@ impl MetaChange {
                     }
                 })
             }
-            MetaChange::TagExistence { tag, present } => {
+            MetaChange::TagExistence { tag, present, .. } => {
                 let config = Config::load(&ws.root)?;
                 Ok(
                     match config.tags.iter().find(|current| current.name == tag.name) {
@@ -446,19 +469,19 @@ impl MetaChange {
                     "the source of {skill} was changed since"
                 ))),
             },
-            MetaChange::PresetExistence { preset, present } => {
-                match ws.presets.load(&preset.name)? {
-                    None if *present => Ok(Fate::Ready),
-                    None => Ok(Fate::Done),
-                    Some(current) if current == *preset => {
-                        Ok(if *present { Fate::Done } else { Fate::Ready })
-                    }
-                    Some(_) => Ok(Fate::Blocked(format!(
-                        "preset {} changed since creation",
-                        preset.name
-                    ))),
+            MetaChange::PresetExistence {
+                preset, present, ..
+            } => match ws.presets.load(&preset.name)? {
+                None if *present => Ok(Fate::Ready),
+                None => Ok(Fate::Done),
+                Some(current) if current == *preset => {
+                    Ok(if *present { Fate::Done } else { Fate::Ready })
                 }
-            }
+                Some(_) => Ok(Fate::Blocked(format!(
+                    "preset {} changed since creation",
+                    preset.name
+                ))),
+            },
             MetaChange::Preset {
                 name,
                 added,
@@ -514,14 +537,18 @@ impl MetaChange {
                 Config::rename_tag_entry(&ws.root, from, to)?;
                 Ok(format!("[[tags]] entry {from} moved to {to}"))
             }
-            MetaChange::TagExistence { tag, present } => {
-                Config::edit_tags(&ws.root, |tags| {
-                    if *present {
-                        tags.push(tag.clone());
-                    } else {
+            MetaChange::TagExistence {
+                tag,
+                document,
+                present,
+            } => {
+                if *present {
+                    ws.tags.restore(tag, document)?;
+                } else {
+                    Config::edit_tags(&ws.root, |tags| {
                         tags.retain(|current| current.name != tag.name);
-                    }
-                })?;
+                    })?;
+                }
                 Ok(format!(
                     "{} tag {}",
                     if *present { "restored" } else { "removed" },
@@ -555,9 +582,13 @@ impl MetaChange {
                     }
                 ))
             }
-            MetaChange::PresetExistence { preset, present } => {
+            MetaChange::PresetExistence {
+                preset,
+                document,
+                present,
+            } => {
                 if *present {
-                    ws.presets.save(preset)?;
+                    ws.presets.restore(preset, document)?;
                 } else {
                     ws.presets.remove(&preset.name)?;
                 }
@@ -678,7 +709,7 @@ pub fn tag_edit(
 ) -> Result<(String, Option<Intent>)> {
     let before = all_tags(ws)?;
     let entries_before = tag_entry_names(ws)?;
-    let definitions_before = Config::load(&ws.root)?.tags;
+    let documents_before = ws.tags.documents()?;
     let message = write(ws)?;
     let after = all_tags(ws)?;
     let entries_after = tag_entry_names(ws)?;
@@ -697,10 +728,11 @@ pub fn tag_edit(
             to: (*to).clone(),
         });
     } else {
-        for tag in definitions_before {
+        for (tag, document) in documents_before {
             if gone.contains(&&tag.name) {
                 changes.push(MetaChange::TagExistence {
                     tag,
+                    document,
                     present: false,
                 });
             }
@@ -822,23 +854,33 @@ pub fn preset_create_with(
     Ok((
         format!("created {name} — open Actions to edit skills or description"),
         Some(Intent::Meta(vec![MetaChange::PresetExistence {
+            document: crate::preset::PresetStore::serialize(&preset)?,
             preset,
             present: true,
         }])),
     ))
 }
 
+/// A preset together with the document that defines it, read before a step
+/// removes the file.
+fn preset_document(ws: &Workspace, name: &str) -> Result<(crate::preset::Preset, Vec<u8>)> {
+    let normalized = crate::group_filename::normalize_name(name)?;
+    ws.presets
+        .documents()?
+        .into_iter()
+        .find(|(preset, _)| preset.name == normalized)
+        .with_context(|| format!("no such preset: {name}"))
+}
+
 /// Delete a preset while retaining its complete definition for undo.
 pub fn preset_delete(ws: &Workspace, name: &str) -> Result<(String, Option<Intent>)> {
-    let preset = ws
-        .presets
-        .load(name)?
-        .with_context(|| format!("no such preset: {name}"))?;
+    let (preset, document) = preset_document(ws, name)?;
     ws.presets.remove(name)?;
     Ok((
         format!("deleted preset {name}"),
         Some(Intent::Meta(vec![MetaChange::PresetExistence {
             preset,
+            document,
             present: false,
         }])),
     ))
@@ -948,10 +990,7 @@ pub fn preset_merge(
     source: &str,
     target: &str,
 ) -> Result<(String, Option<Intent>)> {
-    let source_preset = ws
-        .presets
-        .load(source)?
-        .with_context(|| format!("no such preset: {source}"))?;
+    let (source_preset, source_document) = preset_document(ws, source)?;
     let target_before = ws
         .presets
         .load(target)?
@@ -968,6 +1007,7 @@ pub fn preset_merge(
         Some(Intent::Meta(vec![
             MetaChange::PresetExistence {
                 preset: source_preset,
+                document: source_document,
                 present: false,
             },
             MetaChange::Preset {

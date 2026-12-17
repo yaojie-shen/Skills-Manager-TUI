@@ -2,7 +2,9 @@
 //!
 //! Reads tolerate non-canonical filenames produced by merges; the next write
 //! canonicalizes the set. Unchanged documents keep their bytes, while changed
-//! documents have only the group's declared fields patched.
+//! documents have only the group's declared fields patched. A group put back
+//! after a removal starts from the document it was removed with, under the
+//! same rule.
 
 use crate::{group_filename, meta::MetaStore, paths::meta_dir};
 use anyhow::{Context, Result, bail, ensure};
@@ -152,6 +154,12 @@ impl<G: Group> GroupStore<G> {
     pub fn list(&self) -> Result<Vec<G>> {
         Ok(Self::values(&self.entries()?))
     }
+    /// Every group with the bytes of its document, from one read, in name order.
+    pub(crate) fn documents(&self) -> Result<Vec<(G, Vec<u8>)>> {
+        let mut entries = self.entries()?;
+        entries.sort_by(|a, b| a.group.name().cmp(b.group.name()));
+        Ok(entries.into_iter().map(|e| (e.group, e.bytes)).collect())
+    }
     pub fn load(&self, name: &str) -> Result<Option<G>> {
         let name = group_filename::normalize_name(name)?;
         Ok(self
@@ -176,7 +184,7 @@ impl<G: Group> GroupStore<G> {
         if values == Self::values(&before) {
             return Ok(());
         }
-        self.write(&before, values, None)
+        self.write(&before, values, None, None)
     }
     pub fn save(&self, group: &G) -> Result<()> {
         let mut group = group.clone();
@@ -199,6 +207,30 @@ impl<G: Group> GroupStore<G> {
         })?;
         ensure!(found, "no such {}: {name}", G::KIND);
         Ok(())
+    }
+    /// Put back a group that was removed, given the document it was removed
+    /// with. While that document still describes `group` it is written back
+    /// byte for byte; if the two differ, only the declared fields are patched
+    /// onto it, as for any other edit; a document that cannot be read as this
+    /// group is ignored and a fresh one is written.
+    pub(crate) fn restore(&self, group: &G, document: &[u8]) -> Result<()> {
+        let mut group = group.clone();
+        group.normalize()?;
+        let _lock = MetaStore::new(&self.root).lock()?;
+        let before = self.entries()?;
+        ensure!(
+            !before.iter().any(|e| e.group.name() == group.name()),
+            "{} {} already exists",
+            G::KIND,
+            group.name()
+        );
+        let removed = self
+            .parse_entries(vec![(self.path(group.name()), document.to_vec())])
+            .ok()
+            .and_then(|mut entries| entries.pop());
+        let mut values = Self::values(&before);
+        values.push(group);
+        self.write(&before, values, None, removed.as_ref())
     }
     pub fn rename(&self, old: &str, new: &str) -> Result<()> {
         let old = group_filename::normalize_name(old)?;
@@ -223,7 +255,7 @@ impl<G: Group> GroupStore<G> {
             .find(|g| g.name() == old)
             .unwrap()
             .name_mut() = new.clone();
-        self.write(&before, values, Some((&old, &new)))
+        self.write(&before, values, Some((&old, &new)), None)
     }
     pub fn merge(&self, source: &str, target: &str) -> Result<()> {
         let source = group_filename::normalize_name(source)?;
@@ -247,13 +279,14 @@ impl<G: Group> GroupStore<G> {
             .with_context(|| format!("no such {}: {target}", G::KIND))?;
         target_group.skills_mut().append(source_group.skills_mut());
         values.retain(|g| g.name() != source);
-        self.write(&before, values, None)
+        self.write(&before, values, None, None)
     }
     fn write(
         &self,
         before: &[Entry<G>],
         mut desired: Vec<G>,
         renamed: Option<(&str, &str)>,
+        restored: Option<&Entry<G>>,
     ) -> Result<()> {
         for group in &mut desired {
             group.normalize()?;
@@ -274,12 +307,18 @@ impl<G: Group> GroupStore<G> {
         let mut entries = Vec::new();
         for group in desired {
             let path = self.path_for_stem(&allocation[group.name()]);
-            let old = previous.get(group.name()).copied().or_else(|| {
-                // A rename carries the source document's comments to its new name.
-                renamed
-                    .filter(|(_, new)| *new == group.name())
-                    .and_then(|(old, _)| previous.get(old).copied())
-            });
+            let old = previous
+                .get(group.name())
+                .copied()
+                .or_else(|| {
+                    // A rename carries the source document's comments to its new name.
+                    renamed
+                        .filter(|(_, new)| *new == group.name())
+                        .and_then(|(old, _)| previous.get(old).copied())
+                })
+                // A restored group starts from the document it was removed
+                // with, provided that document is one for this group.
+                .or(restored.filter(|entry| entry.group.name() == group.name()));
             let bytes = match old {
                 Some(old) if old.group == group => old.bytes.clone(),
                 Some(old) => {
@@ -574,6 +613,49 @@ mod tests {
             format!("{:#}", store.list().unwrap_err())
                 .contains(&format!("invalid {} store entry", G::KIND))
         );
+    }
+
+    #[test]
+    fn restore_writes_the_removed_document_back_or_a_fresh_one() {
+        let temp = DownloadDir::new("group-restore").unwrap();
+        let store = GroupStore::<Preset>::new(temp.path());
+        let daily = Preset {
+            name: "daily".into(),
+            skills: vec!["one".into()],
+            ..Preset::default()
+        };
+        let document = b"# keep me\nskills = ['one']\nowner = 'me'\nname = 'daily'\nschema = 1\n";
+
+        store.restore(&daily, document).unwrap();
+        assert_eq!(std::fs::read(store.path("daily")).unwrap(), document);
+        let error = format!("{:#}", store.restore(&daily, document).unwrap_err());
+        assert_eq!(error, "preset daily already exists");
+
+        // The fields win where the document disagrees with them; the rest of
+        // the document stays.
+        store.remove("daily").unwrap();
+        let grown = Preset {
+            skills: vec!["one".into(), "two".into()],
+            ..daily.clone()
+        };
+        store.restore(&grown, document).unwrap();
+        let text = std::fs::read_to_string(store.path("daily")).unwrap();
+        assert!(
+            text.starts_with("# keep me\n") && text.contains("owner = 'me'"),
+            "{text}"
+        );
+        assert_eq!(store.load("daily").unwrap(), Some(grown));
+
+        // A document for another group, or one that does not parse, is not used.
+        for unusable in [&b"schema = 1\nname = 'other'\n"[..], b"[broken"] {
+            store.remove("daily").unwrap();
+            store.restore(&daily, unusable).unwrap();
+            assert_eq!(
+                std::fs::read(store.path("daily")).unwrap(),
+                GroupStore::<Preset>::serialize(&daily).unwrap()
+            );
+            assert_eq!(store.list().unwrap().len(), 1);
+        }
     }
 
     #[test]
