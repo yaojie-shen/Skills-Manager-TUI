@@ -1428,17 +1428,14 @@ impl App {
                     snap: &self.snap,
                     settings: &self.settings,
                 };
+                // Health records every result. Its summary reports a batch
+                // and anything checked while Health is open; a single skill
+                // checked elsewhere is reported by name instead.
+                let summary = self.health.on_check(&results, &ctx);
                 if self.tab == Tab::Health || results.len() > 1 {
-                    self.health.on_check(&results, &ctx)
+                    summary
                 } else {
-                    let mut acts = self.search.on_check(&results, &ctx);
-                    acts.extend(
-                        self.health
-                            .on_check(&results, &ctx)
-                            .into_iter()
-                            .filter(|a| !matches!(a, Action::Toast(_))),
-                    );
-                    acts
+                    self.search.on_check(&results, &ctx)
                 }
             }
             TaskOutput::Prepared(key, Ok(prepared)) => {

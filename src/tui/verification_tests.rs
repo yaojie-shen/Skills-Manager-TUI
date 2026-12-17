@@ -397,6 +397,149 @@ fn verification_failure_is_visible_after_the_transient_toast_and_clears_on_retry
     app.handle(message);
 }
 
+fn failed_update_check(app: &App, key: &str) -> skills::ops::update::CheckOutput {
+    skills::ops::update::CheckOutput {
+        key: key.into(),
+        source: app.snap.get(key).unwrap().source.clone(),
+        result: Err(anyhow::anyhow!("source offline")),
+    }
+}
+
+fn screen(app: &mut App) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[test]
+fn failed_update_check_is_reported_once_and_never_as_a_success() {
+    let (_temp, mut app, _rx) = fixture();
+    // From the Library, a single failed check names the skill and its reason.
+    let actions = app.on_task(7, TaskOutput::Check(vec![failed_update_check(&app, KEY)]));
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::Error(message)] if message.contains(KEY) && message.contains("source offline")
+        ),
+        "one failed check must produce exactly one error"
+    );
+
+    // Health lists that failure although the check finished on another tab.
+    app.tab = Tab::Health;
+    assert!(
+        screen(&mut app).contains("source offline"),
+        "a check that failed while another tab was open must be listed in Health"
+    );
+
+    // In Health the result is summarized, and the summary must count the failure.
+    let actions = app.on_task(8, TaskOutput::Check(vec![failed_update_check(&app, KEY)]));
+    match actions.as_slice() {
+        [Action::Error(message)] => assert!(message.contains("1 failed"), "{message}"),
+        [Action::Toast(message)] => panic!("failed check reported as a success: {message}"),
+        _ => panic!("expected exactly one summary"),
+    }
+}
+
+#[test]
+fn failed_update_check_in_a_batch_is_summarized_as_one_error_from_another_tab() {
+    let (_temp, mut app, _rx) = fixture();
+    // A second skill of the same repository, so the batch holds two skills.
+    let other = "repos/demo/lint";
+    let path = app.ws.root.join(other);
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(
+        path.join("SKILL.md"),
+        "---\nname: lint\ndescription: Lint code\n---\nBody\n",
+    )
+    .unwrap();
+    let source = Source::Archive {
+        url: "https://example.com/skills.tar.gz".into(),
+        subpath: Some("lint".into()),
+        revision: Some("v1".into()),
+    };
+    app.ws
+        .meta
+        .save(
+            other,
+            &SkillMeta {
+                source: Some(source.clone()),
+                baseline: Some(Baseline {
+                    hash: skills::hash::hash_directory(&path).unwrap(),
+                    hash_algo: skills::hash::HASH_ALGO,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    app.snap = app.ws.inventory().unwrap();
+    app.on_snapshot();
+
+    // One skill cannot be checked, the other has an update. Outside Health
+    // the batch still gets one summary, and that summary counts the failure.
+    app.tab = Tab::Repos;
+    let update_found = skills::ops::update::CheckOutput {
+        key: other.into(),
+        source: app.snap.get(other).unwrap().source.clone(),
+        result: Ok(skills::ops::update::CheckResult {
+            skill: other.into(),
+            source,
+            url: "https://example.com/skills.tar.gz".into(),
+            branch: None,
+            installed: Some("v1".into()),
+            remote: "v2".into(),
+            update_available: true,
+        }),
+    };
+    let actions = app.on_task(
+        7,
+        TaskOutput::Check(vec![failed_update_check(&app, KEY), update_found]),
+    );
+    match actions.as_slice() {
+        [Action::Error(message)] => {
+            assert!(
+                message.contains("checked 2 skill(s), 1 with updates"),
+                "{message}"
+            );
+            assert!(message.contains("1 failed"), "{message}");
+        }
+        [Action::Toast(message)] => panic!("failed batch reported as a success: {message}"),
+        _ => panic!("a batch must produce exactly one summary"),
+    }
+}
+
+#[test]
+fn failed_update_check_stays_in_health_after_the_next_snapshot() {
+    let (_temp, mut app, _rx) = fixture();
+    app.tab = Tab::Health;
+    app.on_task(7, TaskOutput::Check(vec![failed_update_check(&app, KEY)]));
+    assert!(screen(&mut app).contains("source offline"));
+
+    // Opening Health verifies content, which replaces the snapshot.
+    app.verification_task = Some(100);
+    app.latest_scan_task = Some(100);
+    app.on_task(100, TaskOutput::Verified(outcome(&app, app.ws.scan())));
+    assert_eq!(app.snap.get(KEY).unwrap().status, SkillStatus::Repository);
+    assert!(
+        screen(&mut app).contains("source offline"),
+        "the failure and its reason must outlive content verification"
+    );
+
+    // So does any later inventory refresh.
+    app.latest_scan_task = Some(101);
+    app.on_task(101, TaskOutput::Scan(outcome(&app, app.ws.inventory())));
+    assert!(
+        screen(&mut app).contains("source offline"),
+        "the failure and its reason must outlive an inventory refresh"
+    );
+}
+
 #[test]
 fn explicit_verification_reloads_configuration_and_agent_inventory() {
     let (_temp, mut app, rx) = fixture();

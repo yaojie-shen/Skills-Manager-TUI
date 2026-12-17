@@ -4,6 +4,9 @@
 //! says *why* the selected item is here and what can be done about it. The
 //! footer shows only the applicable keys, so the user never has to guess which
 //! repair fits the row under the cursor.
+//! Update-check results, failures included, are session state: a result stays
+//! until the skill is checked again or `refresh` finds that the skill no longer
+//! records the source that was checked.
 //! Replacement-skill filtering preserves the eligible choices' bounded viewport.
 
 mod context;
@@ -39,7 +42,7 @@ struct Caps {
 }
 
 impl Caps {
-    fn of(r: &SkillRecord, check: Option<&Result<CheckResult, String>>) -> Self {
+    fn of(r: &SkillRecord, check: Option<&Result<CheckResult, FailedCheck>>) -> Self {
         let remote = r.source.as_ref().is_some_and(Source::is_remote);
         let update_available = matches!(check, Some(Ok(c)) if c.update_available);
         Caps {
@@ -59,6 +62,14 @@ impl Caps {
                 ),
         }
     }
+}
+
+/// An update check that could not be completed, with the source the skill
+/// recorded when it ran. `HealthView::refresh` keeps the failure for as long
+/// as the skill still records that source.
+struct FailedCheck {
+    source: Option<Source>,
+    reason: String,
 }
 
 struct Row {
@@ -90,8 +101,9 @@ pub struct HealthView {
     detail_rows: usize,
     detail_height: u16,
     preview: Overlay,
-    /// key -> last check result
-    checks: BTreeMap<String, Result<CheckResult, String>>,
+    /// key -> last check result, kept until the skill is checked again or
+    /// `refresh` finds that it no longer records the source that was checked.
+    checks: BTreeMap<String, Result<CheckResult, FailedCheck>>,
 }
 
 /// The content hash without its algorithm prefix, cut to the same length as
@@ -185,18 +197,28 @@ impl HealthView {
         ctx: &Ctx,
     ) -> Vec<Action> {
         for (k, r) in results {
-            self.checks
-                .insert(k.clone(), r.as_ref().cloned().map_err(|e| format!("{e:#}")));
+            let result = r.as_ref().cloned().map_err(|e| FailedCheck {
+                // The app only hands over results for the source this
+                // snapshot records, so the record names what was checked.
+                source: ctx.snap.get(k).and_then(|record| record.source.clone()),
+                reason: format!("{e:#}"),
+            });
+            self.checks.insert(k.clone(), result);
         }
         self.rebuild(ctx);
         let n = results
             .iter()
             .filter(|(_, r)| r.as_ref().map(|c| c.update_available).unwrap_or(false))
             .count();
-        vec![Action::Toast(format!(
-            "checked {} skill(s), {n} with updates",
-            results.len()
-        ))]
+        let failed = results.iter().filter(|(_, r)| r.is_err()).count();
+        let summary = format!("checked {} skill(s), {n} with updates", results.len());
+        vec![if failed == 0 {
+            Action::Toast(summary)
+        } else {
+            Action::Error(format!(
+                "{summary}, {failed} failed; Health lists the reasons"
+            ))
+        }]
     }
 
     fn rebuild(&mut self, ctx: &Ctx) {
@@ -422,9 +444,10 @@ impl HealthView {
                         ),
                         th.accent(),
                     )),
-                    Some(Err(e)) => {
-                        spans.push(Span::styled(format!("  check failed: {e}"), th.err()))
-                    }
+                    Some(Err(e)) => spans.push(Span::styled(
+                        format!("  check failed: {}", e.reason),
+                        th.err(),
+                    )),
                     _ => {}
                 }
                 ListItem::new(Line::from(spans))
@@ -736,7 +759,7 @@ impl HealthView {
             Some(Err(e)) => {
                 lines.push(Line::from(""));
                 lines.push(heading("update check"));
-                lines.push(kv("failed", e.clone(), th));
+                lines.push(kv("failed", e.reason.clone(), th));
             }
             None => {}
         }
@@ -850,7 +873,10 @@ impl View for HealthView {
                     source.same_location(&check.source)
                         && source.revision() == check.source.revision()
                 }),
-                Err(_) => false,
+                // A failure says nothing about upstream, so no later scan
+                // can settle it: it stays until the skill is checked again or
+                // stops recording the source that was checked.
+                Err(failed) => failed.source == record.source,
             }
         });
         self.rebuild(ctx);
@@ -1626,6 +1652,262 @@ mod tests {
         let (failed, _, _) = render(&mut view, &ctx, 100, 24);
         assert!(failed.contains("Verification failed: disk offline"));
         assert!(failed.contains("verification failed"));
+    }
+
+    const ARCHIVE_URL: &str = "https://example.test/demo.tar.gz";
+
+    fn archive_source(name: &str, revision: &str) -> Source {
+        Source::Archive {
+            url: ARCHIVE_URL.into(),
+            subpath: Some(name.into()),
+            revision: Some(revision.into()),
+        }
+    }
+
+    /// A Library of verified repository skills `repos/demo/<name>`, each
+    /// installed at revision `v1`, so nothing is listed until a check says so.
+    fn library_of_repository_skills(
+        label: &str,
+        names: &[&str],
+    ) -> (skills::ops::DownloadDir, Workspace) {
+        let root = skills::ops::DownloadDir::new(label).unwrap();
+        skills::config::Config {
+            agents: vec![],
+            ..Default::default()
+        }
+        .save(root.path())
+        .unwrap();
+        let ws = Workspace::open(root.path()).unwrap();
+        for name in names {
+            let key = format!("repos/demo/{name}");
+            let directory = root.path().join(&key);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(
+                directory.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name}\n---\nBody"),
+            )
+            .unwrap();
+            ws.meta
+                .save(
+                    &key,
+                    &skills::meta::SkillMeta {
+                        source: Some(archive_source(name, "v1")),
+                        baseline: Some(skills::meta::Baseline {
+                            hash: skills::hash::hash_directory(&directory).unwrap(),
+                            hash_algo: skills::hash::HASH_ALGO,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        (root, ws)
+    }
+
+    fn check_result(name: &str, remote: &str) -> anyhow::Result<CheckResult> {
+        Ok(CheckResult {
+            skill: format!("repos/demo/{name}"),
+            source: archive_source(name, "v1"),
+            url: ARCHIVE_URL.into(),
+            branch: None,
+            installed: Some("v1".into()),
+            remote: remote.into(),
+            update_available: remote != "v1",
+        })
+    }
+
+    fn listed_skills(view: &HealthView) -> Vec<&str> {
+        view.rows
+            .iter()
+            .filter(|row| row.heading.is_none() && row.agent.is_none())
+            .map(|row| row.key.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn failed_update_check_stays_listed_until_checked_again_or_the_skill_changes() {
+        let (root, ws) =
+            library_of_repository_skills("health-failed-check", &["alpha", "beta", "gamma"]);
+        let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
+        let (alpha, beta, gamma) = ("repos/demo/alpha", "repos/demo/beta", "repos/demo/gamma");
+        let snap = ws.scan().unwrap();
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        let mut view = HealthView::default();
+        view.refresh(&ctx);
+        assert!(
+            listed_skills(&view).is_empty(),
+            "verified skills are healthy"
+        );
+        let failure = || Err(anyhow::anyhow!("source offline"));
+        view.on_check(
+            &[
+                (alpha.into(), failure()),
+                (beta.into(), failure()),
+                (gamma.into(), failure()),
+            ],
+            &ctx,
+        );
+        assert_eq!(listed_skills(&view), [alpha, beta, gamma]);
+
+        // A rescan of the unchanged Library keeps each failure and its reason.
+        let snap = ws.scan().unwrap();
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        view.refresh(&ctx);
+        assert_eq!(listed_skills(&view), [alpha, beta, gamma]);
+        let record = snap.get(alpha).unwrap();
+        let detail = view
+            .detail_lines(record, Caps::of(record, view.checks.get(alpha)), &ctx)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(detail.contains("source offline"), "{detail}");
+        // The list names the problem; the pane beside it carries the reason.
+        let (text, _, _) = render(&mut view, &ctx, 160, 30);
+        assert!(text.contains("check failed"));
+        assert!(text.contains("source offline"));
+
+        // Checking again replaces the failure with the newer result.
+        view.on_check(&[(alpha.into(), check_result("alpha", "v1"))], &ctx);
+        assert_eq!(listed_skills(&view), [beta, gamma]);
+
+        // Another installed revision is not what the failed check ran against.
+        let mut meta = ws.meta.load(beta).unwrap().unwrap();
+        meta.source = Some(archive_source("beta", "v2"));
+        ws.meta.save(beta, &meta).unwrap();
+        let snap = ws.scan().unwrap();
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        view.refresh(&ctx);
+        assert_eq!(listed_skills(&view), [gamma]);
+
+        // A removed skill takes its failure with it.
+        std::fs::remove_dir_all(root.path().join(gamma)).unwrap();
+        ws.meta.remove(gamma).unwrap();
+        let snap = ws.scan().unwrap();
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        view.refresh(&ctx);
+        assert!(listed_skills(&view).is_empty());
+        assert_eq!(view.checks.keys().collect::<Vec<_>>(), [alpha]);
+    }
+
+    #[test]
+    fn failed_check_of_a_skill_without_a_source_lasts_until_one_is_recorded() {
+        let (_root, ws) = library_of_repository_skills("health-failed-check-no-source", &["alpha"]);
+        let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
+        let key = "repos/demo/alpha";
+        let recorded = ws.meta.load(key).unwrap().unwrap();
+        ws.meta.remove(key).unwrap();
+        let snap = ws.scan().unwrap();
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        assert_eq!(snap.get(key).unwrap().status, SkillStatus::MissingSource);
+        let mut view = HealthView::default();
+        view.refresh(&ctx);
+        view.on_check(
+            &[(key.into(), Err(anyhow::anyhow!("no source recorded")))],
+            &ctx,
+        );
+        let failure_shown = |view: &HealthView, ctx: &Ctx| {
+            let record = ctx.snap.get(key).unwrap();
+            view.detail_lines(record, Caps::of(record, view.checks.get(key)), ctx)
+                .iter()
+                .any(|line| line.to_string().contains("no source recorded"))
+        };
+        assert!(failure_shown(&view, &ctx));
+
+        let snap = ws.scan().unwrap();
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        view.refresh(&ctx);
+        assert!(
+            failure_shown(&view, &ctx),
+            "nothing about the skill changed, so the failure still stands"
+        );
+
+        ws.meta.save(key, &recorded).unwrap();
+        let snap = ws.scan().unwrap();
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        view.refresh(&ctx);
+        assert!(!failure_shown(&view, &ctx));
+        assert!(listed_skills(&view).is_empty());
+    }
+
+    #[test]
+    fn update_check_summary_reports_failed_checks_as_an_error() {
+        let (_root, ws) =
+            library_of_repository_skills("health-check-summary", &["alpha", "beta", "gamma"]);
+        let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
+        let snap = ws.scan().unwrap();
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        let mut view = HealthView::default();
+        view.refresh(&ctx);
+
+        let actions = view.on_check(
+            &[
+                ("repos/demo/alpha".into(), check_result("alpha", "v2")),
+                ("repos/demo/beta".into(), check_result("beta", "v1")),
+            ],
+            &ctx,
+        );
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Toast(text)] if text == "checked 2 skill(s), 1 with updates"
+            ),
+            "a batch without failures keeps its plain summary"
+        );
+
+        let actions = view.on_check(
+            &[
+                ("repos/demo/alpha".into(), check_result("alpha", "v2")),
+                (
+                    "repos/demo/beta".into(),
+                    Err(anyhow::anyhow!("source offline")),
+                ),
+                (
+                    "repos/demo/gamma".into(),
+                    Err(anyhow::anyhow!("source offline")),
+                ),
+            ],
+            &ctx,
+        );
+        let summary = match actions.as_slice() {
+            [Action::Error(text)] => text,
+            [Action::Toast(text)] => panic!("failed checks reported as a success: {text}"),
+            _ => panic!("expected exactly one summary"),
+        };
+        assert!(summary.contains("1 with updates"), "{summary}");
+        assert!(summary.contains("2 failed"), "{summary}");
     }
 }
 
