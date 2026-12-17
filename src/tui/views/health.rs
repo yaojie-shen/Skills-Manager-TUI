@@ -1086,13 +1086,18 @@ impl View for HealthView {
             }
         }
         *self.list.state.offset_mut() = offset;
+        // Rows are not re-formatted while the pane has no width (zero doubles
+        // as "not yet formatted"), so the formatted rows can be fewer than
+        // `rows` here. The stored offset keeps the scroll position for the
+        // next frame that has room.
         let end = (offset + height).min(self.formatted_rows.len());
+        let start = offset.min(end);
         let mut visible = self
             .list
             .state
             .with_selected(selected.map(|selected| selected - offset));
         *visible.offset_mut() = 0;
-        let list = List::new(self.formatted_rows[offset..end].to_vec())
+        let list = List::new(self.formatted_rows[start..end].to_vec())
             .highlight_style(th.selected())
             .highlight_symbol("▸ ");
         f.render_stateful_widget(list, left, &mut visible);
@@ -1908,6 +1913,117 @@ mod tests {
         };
         assert!(summary.contains("1 with updates"), "{summary}");
         assert!(summary.contains("2 failed"), "{summary}");
+    }
+
+    /// A Library holding only invalid directories, so Health lists one fault
+    /// row per name under a single heading.
+    fn library_of_invalid_skills(label: &str, names: &[&str]) -> skills::ops::DownloadDir {
+        let root = skills::ops::DownloadDir::new(label).unwrap();
+        skills::config::Config {
+            agents: vec![],
+            ..Default::default()
+        }
+        .save(root.path())
+        .unwrap();
+        for name in names {
+            std::fs::create_dir_all(root.path().join(name)).unwrap();
+        }
+        root
+    }
+
+    /// Sizes at which drawing panics, with the panic output kept in the log.
+    fn sizes_that_panic(
+        widths: std::ops::RangeInclusive<u16>,
+        mut draw: impl FnMut(u16, u16),
+    ) -> Vec<(u16, u16)> {
+        let mut failed = Vec::new();
+        for width in widths {
+            for height in 0..=30 {
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(width, height)));
+                if outcome.is_err() {
+                    failed.push((width, height));
+                }
+            }
+        }
+        failed
+    }
+
+    #[test]
+    fn list_draws_when_the_first_frame_has_no_room_for_it() {
+        let names: Vec<String> = (0..12).map(|i| format!("invalid-{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let root = library_of_invalid_skills("health-narrow-first-frame", &names);
+        let ws = Workspace::open(root.path()).unwrap();
+        let snap = ws.scan().unwrap();
+        let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
+        let ctx = Ctx {
+            ws: &ws,
+            snap: &snap,
+            settings: &settings,
+        };
+        // The filter panel's borders take two columns, so widths 0, 1 and 2
+        // all leave the list pane without any width.
+        let draw = |last: bool, width: u16, height: u16| {
+            let mut view = HealthView::default();
+            view.refresh(&ctx);
+            assert_eq!(view.rows.len(), names.len() + 1);
+            if last {
+                view.list.last(view.rows.len());
+            }
+            render(&mut view, &ctx, width, height);
+            // The same view must still show its selection once there is room.
+            let (text, _, selected) = render(&mut view, &ctx, 120, 30);
+            assert!(text.contains(&view.rows[selected].key));
+            assert_virtual_render_matches_full(&mut view, &ctx, 120, 30);
+        };
+        let first_selected = sizes_that_panic(0..=3, |width, height| draw(false, width, height));
+        let last_selected = sizes_that_panic(0..=3, |width, height| draw(true, width, height));
+        assert_eq!(
+            (first_selected, last_selected),
+            (vec![], vec![]),
+            "Health must draw at every size, whichever row is selected"
+        );
+    }
+
+    #[test]
+    fn list_draws_when_rows_change_while_it_has_no_room() {
+        let root = library_of_invalid_skills("health-narrow-refresh", &["invalid-a", "invalid-b"]);
+        let ws = Workspace::open(root.path()).unwrap();
+        let before = ws.scan().unwrap();
+        let settings = crate::tui::settings::RuntimeSettings::new(&ws.config);
+        for i in 0..20 {
+            std::fs::create_dir_all(root.path().join(format!("invalid-later-{i:02}"))).unwrap();
+        }
+        let after = ws.scan().unwrap();
+        let failed = sizes_that_panic(0..=3, |width, height| {
+            let ctx = Ctx {
+                ws: &ws,
+                snap: &before,
+                settings: &settings,
+            };
+            let mut view = HealthView::default();
+            view.refresh(&ctx);
+            render(&mut view, &ctx, 120, 30);
+            render(&mut view, &ctx, width, height);
+            let ctx = Ctx {
+                ws: &ws,
+                snap: &after,
+                settings: &settings,
+            };
+            view.refresh(&ctx);
+            assert_eq!(view.rows.len(), 23);
+            view.list.last(view.rows.len());
+            render(&mut view, &ctx, width, height);
+            let (text, _, _) = render(&mut view, &ctx, 120, 30);
+            assert!(text.contains("invalid-later-19"));
+            assert_virtual_render_matches_full(&mut view, &ctx, 120, 30);
+        });
+        assert_eq!(
+            failed,
+            Vec::<(u16, u16)>::new(),
+            "Health must draw at every size after its rows change"
+        );
     }
 }
 
