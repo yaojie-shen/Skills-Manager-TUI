@@ -25,6 +25,7 @@ This Astro + Starlight static site contains the English and Simplified Chinese l
 | `public/` | Static assets |
 | `scripts/*.test.mjs` | Dependency-free Node tests |
 | `scripts/check-links.mjs` | Generated HTML link, asset-target, and fragment validation |
+| `scripts/build-wiki.mjs` | GitHub wiki pages generated from both guide trees |
 
 Landing pages are separate from the Starlight documentation. The English guide index at `src/content/docs/guide/index.md` builds to `/guide/`. The Chinese index builds to `/zh-cn/guide/`. Both paths are relative to the configured base. Other guide filenames become route segments, as in `guide/installation/`.
 
@@ -68,7 +69,7 @@ Run these inside `site/`:
 | `npm run check:links` | Check local `href`/`src` targets and fragment IDs in `dist/`; build first |
 | `npm run test:links` | Alias for the same generated-link checker |
 
-The link checker reads `dist` by default. Pass another build directory with `node scripts/check-links.mjs PATH`. It checks local targets, base-path escapes, and fragment IDs, but does not request external websites. The Node tests cover base normalization, installer and landing wiring, and link-checker fixtures.
+The link checker reads `dist` by default. Pass another build directory with `node scripts/check-links.mjs PATH`. It checks local targets, base-path escapes, and fragment IDs, but does not request external websites. The Node tests cover base normalization, installer and landing wiring, link-checker fixtures, and the wiki generator.
 
 ## GitHub Pages deployment
 
@@ -91,6 +92,14 @@ SITE_BASE=/Skills-Manager-TUI/ SITE_URL=https://yaojie-shen.github.io npm run bu
 SITE_BASE=/Skills-Manager-TUI/ npm run check:links
 npm run preview -- --host 127.0.0.1
 ```
+
+## GitHub wiki
+
+The workflow at `.github/workflows/wiki.yml` tests the wiki generator on pull requests. After a guide change reaches `main`, it regenerates the repository wiki: one page per English and Chinese guide page, plus `Home`, `_Sidebar`, and `_Footer`. A run skips without publishing when `main` has since changed the guide, the captures, the docs sidebar, or the generator, because the run for that newer change publishes it; this is what happens when an older run is re-run. Later commits that leave those files alone do not stop it. Every publish replaces all wiki pages, so edits made in the wiki are overwritten; change the guide instead. To start it manually, open `Actions > Publish wiki > Run workflow`. To preview the pages, run `node scripts/build-wiki.mjs OUTPUT_DIRECTORY`.
+
+GitHub creates the wiki repository together with its first page. Before the first publish, open the repository's Wiki tab and create any page once; until then the publish job fails with that instruction.
+
+Keep `Settings > General > Features > Wikis > Restrict editing to collaborators only` selected; otherwise any GitHub user can change the published pages until the next publish.
 
 ## Validate both root and repository base paths
 

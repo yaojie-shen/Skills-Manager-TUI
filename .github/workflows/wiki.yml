@@ -1,0 +1,114 @@
+name: Publish wiki
+
+# The wiki is generated from the user guide in site/src/content/docs; edits made
+# in the wiki itself are replaced on the next publish. Pull requests only
+# generate and test the pages.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/src/content/docs/**'
+      - 'site/src/generated/**'
+      - 'site/astro.config.mjs'
+      - 'site/scripts/build-wiki.mjs'
+      - 'site/scripts/build-wiki.test.mjs'
+      - '.github/workflows/wiki.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'site/src/content/docs/**'
+      - 'site/src/generated/**'
+      - 'site/astro.config.mjs'
+      - 'site/scripts/build-wiki.mjs'
+      - 'site/scripts/build-wiki.test.mjs'
+      - '.github/workflows/wiki.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs on the same ref never overlap. GitHub keeps one pending run per group and
+# replaces an older pending run with a newer one. The publish step skips a run
+# when main has changed the generator's inputs since its commit, such as a
+# re-run of an older run, so the wiki is never set back to an older guide.
+concurrency:
+  group: wiki-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    name: Generate wiki
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Test wiki generator
+        working-directory: site
+        run: node --test scripts/build-wiki.test.mjs
+
+  publish:
+    name: Publish wiki
+    needs: generate
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Publish generated pages
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Authenticate through environment-only Git config so the token is
+          # never written to disk or embedded in the remote URL.
+          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+
+          # Skip when main has since changed the files the pages are generated
+          # from, such as on a re-run of an older run; that change starts its
+          # own run. Later commits that leave these files alone do not stop it.
+          git fetch --quiet --depth=1 origin main
+          changed=$(git diff --name-only "$GITHUB_SHA" FETCH_HEAD -- site/src/content/docs site/src/generated site/astro.config.mjs site/scripts/build-wiki.mjs)
+          if [[ -n "$changed" ]]; then
+            echo "::notice::main at $(git rev-parse FETCH_HEAD) has changed the wiki sources since $GITHUB_SHA; leaving the wiki to that change's run"
+            exit 0
+          fi
+
+          wiki_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.wiki.git"
+          wiki="$RUNNER_TEMP/wiki"
+          if ! git ls-remote "$wiki_url" HEAD > /dev/null; then
+            echo "::error::Cannot read $wiki_url. GitHub creates the wiki repository with its first page: open the Wiki tab, create any page once, then start a new run (Actions > Publish wiki > Run workflow)."
+            exit 1
+          fi
+          git clone --quiet "$wiki_url" "$wiki"
+
+          # Replace every page, so pages no longer generated are deleted.
+          find "$wiki" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          node site/scripts/build-wiki.mjs "$wiki"
+
+          cd "$wiki"
+          git add --all
+          if git diff --cached --quiet; then
+            echo "The wiki already matches $GITHUB_SHA."
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit --quiet -m "Generate from $GITHUB_REPOSITORY@$GITHUB_SHA"
+          git push --quiet origin HEAD
+          git -c core.quotePath=false log -1 --stat --format='Published %h: %s'
