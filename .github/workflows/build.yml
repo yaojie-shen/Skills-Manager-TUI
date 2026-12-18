@@ -14,6 +14,11 @@ on:
         required: false
         default: ''
         type: string
+      package_version:
+        description: Version of the .deb and .rpm packages; empty uses the Cargo version
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -32,9 +37,11 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             arch: x86_64
+            deb_arch: amd64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             arch: aarch64
+            deb_arch: arm64
           - os: macos-15
             target: aarch64-apple-darwin
             arch: arm64
@@ -115,10 +122,80 @@ jobs:
           cp LICENSE "dist/$package/LICENSE"
           cp data/dict/LICENSE-*.txt data/dict/SOURCES.md "dist/$package/licenses/"
           tar -czf "dist/$package.tar.gz" -C dist "$package"
+      - name: Build deb and rpm packages
+        id: packages
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          NFPM_VERSION: 2.49.2
+          PACKAGE_VERSION: ${{ inputs.package_version }}
+          PACKAGE_ARCH: ${{ matrix.deb_arch }}
+          RPM_ARCH: ${{ matrix.arch }}
+          SKILLS_BINARY: target/${{ matrix.target }}/release/skills
+        run: |
+          # SHA-256 values from the nfpm release's checksums.txt.
+          case "$RUNNER_ARCH" in
+            X64) nfpm_asset=Linux_x86_64 nfpm_sha256=494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15 ;;
+            ARM64) nfpm_asset=Linux_arm64 nfpm_sha256=c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde ;;
+            *) echo "No pinned nfpm for runner architecture $RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          nfpm_archive="$RUNNER_TEMP/nfpm.tar.gz"
+          curl -fsSL --retry 3 -o "$nfpm_archive" \
+            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_$nfpm_asset.tar.gz"
+          echo "$nfpm_sha256  $nfpm_archive" | sha256sum --check -
+          tar -xzf "$nfpm_archive" -C "$RUNNER_TEMP" nfpm
+
+          cargo_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          echo "cargo_version=$cargo_version" >> "$GITHUB_OUTPUT"
+          export PACKAGE_VERSION="${PACKAGE_VERSION:-$cargo_version}"
+          "$RUNNER_TEMP/nfpm" package --config packaging/nfpm.yaml --packager deb \
+            --target "dist/skills-manager-tui_$PACKAGE_ARCH.deb"
+          "$RUNNER_TEMP/nfpm" package --config packaging/nfpm.yaml --packager rpm \
+            --target "dist/skills-manager-tui.$RPM_ARCH.rpm"
+      - name: Test deb and rpm packages
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          DEB: skills-manager-tui_${{ matrix.deb_arch }}.deb
+          RPM: skills-manager-tui.${{ matrix.arch }}.rpm
+          CARGO_VERSION: ${{ steps.packages.outputs.cargo_version }}
+        run: |
+          # Install each package with its distribution's package manager in a clean
+          # container, check the installed files, then remove it again.
+          expected="skills ${BUILD_VERSION:-$CARGO_VERSION}"
+          licenses="$(cd data/dict && echo LICENSE-*.txt) SOURCES.md"
+          # Expanded inside the containers, not here.
+          # shellcheck disable=SC2016
+          checks='
+            test -x /usr/bin/skills
+            test "$(skills --version)" = "$EXPECTED"
+            for file in $LICENSES; do test -s "$DOCS/$file"; done
+          '
+          docker run --rm -v "$PWD/dist:/dist:ro" -e DEBIAN_FRONTEND=noninteractive \
+            -e EXPECTED="$expected" -e LICENSES="copyright $licenses" -e DOCS=/usr/share/doc/skills-manager-tui \
+            debian:13.8@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 sh -euxc "
+              apt-get install -y --no-install-recommends /dist/$DEB
+              dpkg-query -W skills-manager-tui
+              $checks
+              apt-get remove -y skills-manager-tui
+              test ! -e /usr/bin/skills
+            "
+          docker run --rm -v "$PWD/dist:/dist:ro" \
+            -e EXPECTED="$expected" -e LICENSES="LICENSE $licenses" -e DOCS=/usr/share/licenses/skills-manager-tui \
+            fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c sh -euxc "
+              dnf install -y --setopt=install_weak_deps=False --disablerepo='*' /dist/$RPM
+              rpm -q skills-manager-tui
+              $checks
+              dnf remove -y skills-manager-tui
+              test ! -e /usr/bin/skills
+            "
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

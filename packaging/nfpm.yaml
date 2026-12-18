@@ -1,0 +1,69 @@
+# nfpm configuration for the .deb and .rpm release packages. build.yml runs it
+# from the repository root on the static Linux binary it has already built:
+#
+#   PACKAGE_VERSION=0.1.4 PACKAGE_ARCH=amd64 SKILLS_BINARY=target/x86_64-unknown-linux-musl/release/skills \
+#     nfpm package --config packaging/nfpm.yaml --packager deb --target dist/skills-manager-tui_amd64.deb
+#
+# PACKAGE_ARCH takes Go names (amd64, arm64); nfpm writes x86_64 and aarch64 into the rpm.
+# PACKAGE_VERSION is SemVer: a pre-release becomes `~pre` and build metadata
+# `+meta`, so `0.2.0-rc.1` sorts before `0.2.0` and nightly `0.1.4+nightly.…` after `0.1.4`.
+name: skills-manager-tui
+version: ${PACKAGE_VERSION}
+arch: ${PACKAGE_ARCH}
+platform: linux
+section: utils
+priority: optional
+maintainer: Yaojie Shen <acherstyx@gmail.com>
+homepage: https://github.com/yaojie-shen/Skills-Manager-TUI
+license: MIT
+description: |-
+  Terminal manager for Agent Skills shared between coding agents
+  Skills Manager (the `skills` command) keeps Agent Skills in one central
+  Library and deploys them to coding agents as symlinks. Metadata is TOML on
+  disk; there is no database.
+
+# Only Git imports and root backup need git, and only archive URL imports need
+# curl; local skills, deployment, tags and presets work without either.
+recommends:
+  - git
+  - curl
+
+contents:
+  - src: ${SKILLS_BINARY}
+    dst: /usr/bin/skills
+    expand: true
+    file_info:
+      mode: 0755
+
+  - src: LICENSE
+    dst: /usr/share/doc/skills-manager-tui/copyright
+    packager: deb
+  - src: data/dict/LICENSE-*.txt
+    dst: /usr/share/doc/skills-manager-tui/
+    packager: deb
+  - src: data/dict/SOURCES.md
+    dst: /usr/share/doc/skills-manager-tui/SOURCES.md
+    packager: deb
+
+  # The rpm marks these as %license files. nfpm does not expand globs for that
+  # type, so each file is listed; CI checks the list against data/dict.
+  # rpm removes only directories a package owns, so the package owns this one.
+  - dst: /usr/share/licenses/skills-manager-tui
+    type: dir
+    packager: rpm
+  - src: LICENSE
+    dst: /usr/share/licenses/skills-manager-tui/LICENSE
+    type: license
+    packager: rpm
+  - src: data/dict/LICENSE-ECDICT.txt
+    dst: /usr/share/licenses/skills-manager-tui/LICENSE-ECDICT.txt
+    type: license
+    packager: rpm
+  - src: data/dict/LICENSE-MS-PL.txt
+    dst: /usr/share/licenses/skills-manager-tui/LICENSE-MS-PL.txt
+    type: license
+    packager: rpm
+  - src: data/dict/SOURCES.md
+    dst: /usr/share/licenses/skills-manager-tui/SOURCES.md
+    type: license
+    packager: rpm

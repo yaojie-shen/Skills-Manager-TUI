@@ -9,6 +9,7 @@ on:
     paths:
       - '.github/workflows/**'
       - 'install.sh'
+      - 'packaging/**'
       - 'src/cli.rs'
   workflow_dispatch:
 
@@ -22,6 +23,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       build_version: ${{ steps.version.outputs.build_version }}
+      package_version: ${{ steps.version.outputs.package_version }}
       sha7: ${{ steps.version.outputs.sha7 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,15 +37,26 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
+          import subprocess
           import tomllib
+          from datetime import datetime, timezone
 
           with open("Cargo.toml", "rb") as f:
               version = tomllib.load(f)["package"]["version"]
+          base = version.split('+', 1)[0]
           sha7 = os.environ["COMMIT_SHA"][:7]
-          build_version = f"{version.split('+', 1)[0]}+nightly.{sha7}"
+          build_version = f"{base}+nightly.{sha7}"
+          # deb and rpm compare versions, so package versions put the commit time
+          # (UTC) before the hash: later nightlies sort higher, and all sort above `base`.
+          committed = int(subprocess.check_output(
+              ["git", "show", "-s", "--format=%ct", os.environ["COMMIT_SHA"]], text=True
+          ))
+          stamp = datetime.fromtimestamp(committed, timezone.utc).strftime("%Y%m%d%H%M%S")
+          package_version = f"{base}+nightly.{stamp}.{sha7}"
           print(f"Nightly build version: {build_version}")
+          print(f"Nightly package version: {package_version}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"build_version={build_version}\nsha7={sha7}\n")
+              f.write(f"build_version={build_version}\npackage_version={package_version}\nsha7={sha7}\n")
           PY
 
   build:
@@ -58,6 +71,7 @@ jobs:
     with:
       ref: ${{ github.sha }}
       build_version: ${{ needs.version.outputs.build_version }}
+      package_version: ${{ needs.version.outputs.package_version }}
 
   publish:
     name: Publish nightly prerelease
@@ -99,7 +113,7 @@ jobs:
       - name: Generate checksums
         if: steps.head.outputs.current == 'true'
         working-directory: dist
-        run: sha256sum ./*.tar.gz > SHA256SUMS
+        run: sha256sum ./*.tar.gz ./*.deb ./*.rpm > SHA256SUMS
       - name: Move nightly tag to this commit
         if: steps.head.outputs.current == 'true'
         shell: bash
@@ -131,8 +145,8 @@ jobs:
           if ! gh release view nightly > /dev/null 2>&1; then
             gh release create nightly --verify-tag --prerelease --latest=false --title "$title" --notes-file notes.md
           fi
-          # Archives first, checksums last, so SHA256SUMS never describes missing archives.
-          gh release upload nightly dist/*.tar.gz --clobber
+          # Archives and packages first, checksums last, so SHA256SUMS never describes missing files.
+          gh release upload nightly dist/*.tar.gz dist/*.deb dist/*.rpm --clobber
           gh release upload nightly dist/SHA256SUMS --clobber
           # Update the description last so it never names a commit whose files are not uploaded yet.
           gh release edit nightly --draft=false --prerelease --latest=false --title "$title" --notes-file notes.md
