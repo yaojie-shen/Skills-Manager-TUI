@@ -91,11 +91,15 @@ jobs:
           "$binary" --help > /dev/null
           file "$binary"
           if [[ "$TARGET" == *-unknown-linux-musl ]]; then
-            if readelf -l "$binary" | grep -q INTERP; then
+            # Read readelf's output in full first: `readelf | grep -q` under pipefail
+            # can fail with SIGPIPE when grep exits early, which would skip the error.
+            program_headers=$(readelf -l "$binary")
+            dynamic_section=$(readelf -d "$binary")
+            if grep -q INTERP <<< "$program_headers"; then
               echo 'Linux release must be static: found an ELF interpreter' >&2
               exit 1
             fi
-            if readelf -d "$binary" | grep -q NEEDED; then
+            if grep -q NEEDED <<< "$dynamic_section"; then
               echo 'Linux release must be static: found a shared library dependency' >&2
               exit 1
             fi
