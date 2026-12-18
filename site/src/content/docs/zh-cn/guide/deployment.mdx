@@ -67,7 +67,7 @@ skills --local install ./source --deploy codex
 
 项目目标与 TUI 选择器使用相同的首选目录：Claude 为 `<project>/.claude/skills`，Codex 为 `<project>/.agents/skills`，其中保存指向中心 Library 的链接。在项目范围显式指定内置 Agent 无需先注册。`--all-agents` 仅使用配置中的目标，并映射到项目；项目外的自定义目标会被排除。项目范围下 `agents add` 将项目目标注册到中心配置。所有路径（包括已有符号链接的祖先）必须在项目内部。`--local` 与 `--project` 不能同时指定。
 
-**兼容说明：**旧版 CLI 会通过这两个参数打开独立的 `<project>/.agents/skills` 库，现在不再自动切换。若要继续使用旧库，请显式指定 `--root /path/to/project/.agents/skills`。现有文件不会被移动或删除。
+**兼容说明**：旧版 CLI 会通过这两个参数打开独立的 `<project>/.agents/skills` 库，现在不再自动切换。若要继续使用旧库，请显式指定 `--root /path/to/project/.agents/skills`。现有文件不会被移动或删除。
 
 <DocsTuiCapture frame="agents" caption="Agents 页面按 Agent 和作用域显示部署目标。" />
 
