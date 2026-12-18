@@ -79,7 +79,7 @@ git -C "$SKILLS_HOME" log -5 --oneline
 skills sync --dry-run
 ```
 
-未设置 `SKILLS_HOME` 时，使用实际 root。检查 Git 身份、凭据、网络、当前分支，并确认 root 拥有自己的 `.git` 目录。
+未设置 `SKILLS_HOME` 时，使用实际 root。检查凭据、网络、当前分支，并确认 root 拥有自己的 `.git` 目录。
 
 发生冲突后，本地备份提交通常会保留，merge 会中止。解决 Git 状态后，再运行 `skills sync run`。不要将 force-push 或 `reset --hard` 作为常规恢复方式。关闭自动同步会保留历史，也不会关闭独立的 TUI 状态探测。[根目录备份与同步](../sync/)说明了写入策略。
 

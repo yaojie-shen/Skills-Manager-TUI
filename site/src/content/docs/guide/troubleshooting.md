@@ -79,7 +79,7 @@ git -C "$SKILLS_HOME" log -5 --oneline
 skills sync --dry-run
 ```
 
-Use the actual root if `SKILLS_HOME` is unset. Verify Git identity, credentials, network access, checked-out branch, and that the root owns its `.git` directory.
+Use the actual root if `SKILLS_HOME` is unset. Verify credentials, network access, checked-out branch, and that the root owns its `.git` directory.
 
 After a conflict, the local backup commit is normally retained and the merge is aborted. Resolve the Git state, then retry `skills sync run`. Do not use force-push or `reset --hard` as routine recovery. Disabling automatic sync preserves history and does not disable independent TUI status probes. [Root backup and sync](../sync/) explains the write policy.
 

@@ -14,12 +14,22 @@ description: "使用 Git 备份完整的 Library root。"
 
 ## 配置备份
 
-Root 必须拥有真实的 `.git` 目录；不支持父目录仓库或链接式 Git worktree。新备份使用空远程仓库；已有备份应先克隆，再将克隆目录作为 Library root。Git 提交身份（`user.name` 和 `user.email`）以及远程凭据需要已能正常使用。
+新备份需要一个空的远程仓库，在已有 Library 的机器上运行 `configure`。Root 还没有 Git 仓库时，`configure` 会创建一个；已有仓库必须是 root 自己的 `.git` 目录，不支持父目录仓库或链接式 Git worktree。远程凭据需要已能正常使用。
 
 ```sh
 skills sync status
 skills sync configure git@github.com:YOUR-ACCOUNT/YOUR-BACKUP.git --branch main
 ```
+
+添加另一台机器时，在那台机器上选定一个新的空 root，运行同一条命令。CLI 的 `configure` 会从远程拉取 Library，包括其中的配置和已注册的 Agent。不要先运行 `skills init`：Git 不会覆盖 `init` 写入的 `config.toml`，`configure` 会因此失败。如果已经运行过，删除新 root 中的 `.skills-meta/config.toml`，再重新运行 `configure`。
+
+```sh
+mkdir -p "$HOME/skills-library" "$HOME/.config/skills-tui"
+printf '%s\n' "$HOME/skills-library" > "$HOME/.config/skills-tui/root"
+skills sync configure git@github.com:YOUR-ACCOUNT/YOUR-BACKUP.git --branch main
+```
+
+也可以用 `git clone --branch main URL` 克隆备份，将克隆目录作为 root，再在其中用同一个 URL 运行 `configure`。
 
 | 配置位置 | 立即产生的效果 |
 | --- | --- |
@@ -54,7 +64,7 @@ skills sync configure git@github.com:YOUR-ACCOUNT/YOUR-BACKUP.git --branch main
 
 无论自动同步是否启用，TUI 都会在启动时及后续定期探测状态。探测只更新缓存中的 dirty、ahead、behind 状态；比较远程时可能使用 `.git` 下的独立缓存。
 
-自动同步依据命令声明的 mutation scope，而不是最终 diff。Library 作用域命令成功后，即使文件没有变化，也可能触发同步。同步会暂存 root 中全部未忽略改动，包括此前由外部产生的文件。启动、读取、预览和仅修改 Agent 部署的操作不会触发自动同步。在 TUI 中，自动同步还会等 root 改动不再变化、输入暂停之后才执行；两项等待时间由[配置](../configuration/)中的 `[sync]` 表设置。
+自动同步依据命令声明的 mutation scope，而不是最终 diff。Library 作用域命令成功后，即使文件没有变化，也可能触发同步。同步会暂存 root 中全部未忽略改动，包括此前由外部产生的文件。读取、预览和仅修改 Agent 部署的操作不会触发自动同步，CLI 启动时也不会同步。启用自动同步后，打开的 TUI 在状态探测发现远程有更新或 root 有未提交的改动时也会同步。它会等 root 改动不再变化、输入暂停之后才执行；两项等待时间由[配置](../configuration/)中的 `[sync]` 表设置。
 
 ## 失败行为
 

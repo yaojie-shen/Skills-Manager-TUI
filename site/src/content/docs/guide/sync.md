@@ -14,12 +14,22 @@ This backup is separate from each skill's upstream source. Configuration may con
 
 ## Configure backup
 
-The root must own a real `.git` directory. A parent repository or linked Git worktree is not accepted. For a new backup, use an empty remote. For an existing backup, clone it first and use the clone as the Library root. Git commit identity (`user.name` and `user.email`) and remote credentials must already work.
+For a new backup, run `configure` with an empty remote on the machine that has your Library. If the root has no Git repository, `configure` creates one; an existing repository must be the root's own `.git` directory, not a parent repository or a linked Git worktree. Remote credentials must already work.
 
 ```sh
 skills sync status
 skills sync configure git@github.com:YOUR-ACCOUNT/YOUR-BACKUP.git --branch main
 ```
+
+To add another machine, select a new, empty root there and run the same command. The CLI's `configure` then pulls the Library, including its configuration and registered agents, from the remote. Do not run `skills init` first: Git will not overwrite the `config.toml` that `init` writes, so `configure` fails. If you already ran it, delete `.skills-meta/config.toml` from the new root and run `configure` again.
+
+```sh
+mkdir -p "$HOME/skills-library" "$HOME/.config/skills-tui"
+printf '%s\n' "$HOME/skills-library" > "$HOME/.config/skills-tui/root"
+skills sync configure git@github.com:YOUR-ACCOUNT/YOUR-BACKUP.git --branch main
+```
+
+You can also clone the backup with `git clone --branch main URL`, use the clone as the root, and run `configure` in it with the same URL.
 
 | Where configured | Immediate effect |
 | --- | --- |
@@ -54,7 +64,7 @@ Settings live in the root's `.git/config` as `remote.origin.url`, `skills.sync-b
 
 The TUI probes status at startup and periodically, whether or not automatic sync is enabled. Probes update cached dirty, ahead, and behind state only. Remote comparison may use a separate cache under `.git`.
 
-Automatic sync follows the command's declared mutation scope, not the final diff. A successful Library-scoped command can trigger it even when no files changed. The sync stages every current non-ignored root change, including pre-existing external files. Startup, reads, previews, and Agent-only deployment changes do not trigger automatic sync. In the TUI, automatic sync also waits until root changes stop changing and input pauses; the `[sync]` table in [configuration](../configuration/) sets both waits.
+Automatic sync follows the command's declared mutation scope, not the final diff. A successful Library-scoped command can trigger it even when no files changed. The sync stages every current non-ignored root change, including pre-existing external files. Reads, previews, and Agent-only deployment changes do not trigger automatic sync, and the CLI does not sync when it starts. While automatic sync is enabled, an open TUI also syncs when a status probe finds remote updates or uncommitted root changes. It waits until root changes stop changing and input pauses; the `[sync]` table in [configuration](../configuration/) sets both waits.
 
 ## Failure behavior
 
