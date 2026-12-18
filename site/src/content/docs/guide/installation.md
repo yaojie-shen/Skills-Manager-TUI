@@ -62,6 +62,18 @@ Available overrides:
 | — | `SKILLS_REPO` | Download from another release repository. |
 | — | `SKILLS_NO_PATH_UPDATE=1` | Leave shell profiles unchanged. |
 
+## Arch Linux (AUR)
+
+Arch Linux (community-maintained AUR package, following tagged releases):
+
+```sh
+git clone https://aur.archlinux.org/skills-manager-tui
+cd skills-manager-tui
+makepkg -si
+```
+
+This will sync dependencies, build from source, and install with `pacman -U`. You may also use an AUR helper (such as yay, paru, aurutils) but these are not officially supported by Arch Linux. The AUR package is maintained by a community contributor, not by this project; review its `PKGBUILD` before building.
+
 ## Build from source
 
 From a repository checkout:
@@ -70,6 +82,14 @@ From a repository checkout:
 cargo build --release --locked
 cargo install --path . --locked
 ```
+
+Without a checkout:
+
+```sh
+cargo install --git https://github.com/yaojie-shen/Skills-Manager-TUI --locked
+```
+
+This builds the latest `main`. The crate named `skills` on crates.io is an unrelated project.
 
 The project requires Rust 1.98 or newer and uses edition 2024. Cargo chooses the install destination from its own configuration.
 

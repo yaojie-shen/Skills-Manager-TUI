@@ -62,6 +62,18 @@ export PATH="$HOME/.local/bin:$PATH"
 | — | `SKILLS_REPO` | 从其他发布仓库下载。 |
 | — | `SKILLS_NO_PATH_UPDATE=1` | 不修改 shell 配置。 |
 
+## Arch Linux (AUR)
+
+在 Arch Linux 上，可以使用社区维护的 AUR 软件包安装 Skills Manager，它跟随带 tag 的发布版更新：
+
+```sh
+git clone https://aur.archlinux.org/skills-manager-tui
+cd skills-manager-tui
+makepkg -si
+```
+
+这会同步依赖、从源码构建，并通过 `pacman -U` 安装。也可以使用 AUR 助手（例如 yay、paru、aurutils），但 Arch Linux 官方不支持这些工具。该 AUR 软件包由社区贡献者维护，并非由本项目维护；构建前请先审阅其 `PKGBUILD`。
+
 ## 从源码构建
 
 在仓库检出目录中执行：
@@ -70,6 +82,14 @@ export PATH="$HOME/.local/bin:$PATH"
 cargo build --release --locked
 cargo install --path . --locked
 ```
+
+不使用检出目录时：
+
+```sh
+cargo install --git https://github.com/yaojie-shen/Skills-Manager-TUI --locked
+```
+
+这会构建 `main` 分支的最新代码。crates.io 上名为 `skills` 的 crate 是一个无关的项目。
 
 项目要求 Rust 1.98 或更高版本，并使用 edition 2024。安装位置由 Cargo 配置决定。
 
