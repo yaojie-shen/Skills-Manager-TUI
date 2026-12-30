@@ -129,12 +129,20 @@ fn tag_undo_never_mutates_an_externally_reused_name() {
                             .find(|tag| tag.name == "renamed")
                             .unwrap()
                             .name = "work".into();
+                        tags.iter_mut()
+                            .find(|tag| tag.name == "work")
+                            .unwrap()
+                            .skills
+                            .retain(|s| s != "two");
                     }
                 })
                 .unwrap();
             }
             let plan = (timing != "before-plan")
                 .then(|| history::undo_plan(&f.ws, &f.ws.scan().unwrap(), &intent).unwrap());
+            if operation == "rename" && timing == "after-done-prerequisite-plan" {
+                assert!(matches!(plan, Some(Plan::Write { .. })));
+            }
             Config::edit_tags(&f.ws.root, |tags| {
                 tags.retain(|tag| tag.name != "work");
                 let mut replacement = tag("work", &["extra"]);
@@ -147,6 +155,7 @@ fn tag_undo_never_mutates_an_externally_reused_name() {
                 }
             })
             .unwrap();
+            let before_tags = f.ws.tags.list().unwrap();
             let before_config = std::fs::read(Config::path(&f.ws.root)).unwrap();
             let before_preset = std::fs::read(f.ws.presets.path("daily")).unwrap();
             let plan = plan.unwrap_or_else(|| {
@@ -160,6 +169,11 @@ fn tag_undo_never_mutates_an_externally_reused_name() {
             assert!(
                 message.contains("left as they are") || message.starts_with("already done:"),
                 "{operation}/{timing}: {message}"
+            );
+            assert_eq!(
+                f.ws.tags.list().unwrap(),
+                before_tags,
+                "{operation}/{timing}"
             );
             assert_eq!(
                 std::fs::read(Config::path(&f.ws.root)).unwrap(),
@@ -316,13 +330,7 @@ fn migration_preflights_every_file_before_changing_any_definition() {
             std::fs::read(f.ws.presets.path("z-bad")).unwrap(),
             invalid.as_bytes()
         );
-        // The fixture's old config Tags may already have been migrated and
-        // backed up; this failed Preset preflight must not add another backup.
-        let backups = f.ws.root.join(".skills-meta/backups");
-        let before = std::fs::read_dir(&backups)
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        assert!(before <= 1);
+        assert!(!f.ws.root.join(".skills-meta/backups").exists());
     }
 }
 
@@ -898,6 +906,14 @@ fn cli_group_rename_requires_merge_flag_for_an_existing_target() {
 fn cli_group_properties_share_tui_writes_and_preserve_other_fields() {
     let f = Fixture::new("cli-properties");
     f.cli(&["tag", "create", "empty-new"]);
+    assert!(
+        f.ws.tags
+            .load("empty-new")
+            .unwrap()
+            .unwrap()
+            .skills
+            .is_empty()
+    );
     f.cli(&["tag", "describe", "work", "  Work skills  "]);
     f.cli(&["tag", "color", "work", "#ff8855"]);
     let tag = f.ws.tags.load("work").unwrap().unwrap();

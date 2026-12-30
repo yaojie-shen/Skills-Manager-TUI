@@ -5,6 +5,7 @@ pub mod deploy;
 pub mod edit;
 pub mod install;
 pub mod name_choices;
+pub mod paired;
 pub mod repair;
 pub mod source;
 pub mod sync;
@@ -45,6 +46,7 @@ impl MutationScope {
 
 /// Download and inspection workspace outside the tracked root. Keep final
 /// installation staging on the root filesystem so publication stays atomic.
+#[derive(Debug)]
 pub struct DownloadDir {
     path: Option<std::path::PathBuf>,
 }
@@ -135,6 +137,33 @@ pub fn swap_dir(root: &Path, dest: &Path, new_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A nested destination must stay discoverable and inside the Library.
+/// The last component may itself be a managed skill symlink.
+pub(crate) fn check_skill_parent(root: &Path, path: &Path) -> Result<()> {
+    let relative = path
+        .strip_prefix(root)
+        .context("destination outside the Library")?;
+    let mut parent = root.to_path_buf();
+    for component in relative
+        .parent()
+        .context("missing destination parent")?
+        .components()
+    {
+        parent.push(component);
+        anyhow::ensure!(
+            !parent.is_symlink(),
+            "skill destination crosses a symlink: {}",
+            parent.display()
+        );
+        anyhow::ensure!(
+            !parent.join(crate::skill::SKILL_FILE).is_file(),
+            "cannot nest a skill inside {}",
+            parent.display()
+        );
+    }
+    Ok(())
+}
+
 pub fn require_key(key: &str) -> Result<()> {
     if !crate::repository::valid_id(key) {
         bail!("invalid skill name: {key:?}");
@@ -219,7 +248,8 @@ pub fn git_progress(args: &[&str], progress: &mut dyn FnMut(&str)) -> Result<()>
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .context("running git")?;
     let mut record = Vec::new();
     let mut tail = std::collections::VecDeque::new();
     let mut last = Instant::now() - Duration::from_secs(1);

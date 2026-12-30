@@ -1079,7 +1079,7 @@ fn declared_names_aliases_and_invalid_names_are_handled_before_install() {
 }
 
 #[test]
-fn same_folder_different_sources_require_choice_and_track_actual_link() {
+fn same_folder_different_names_deploy_without_choice_and_track_actual_link() {
     let f = Fixture::new();
     f.put("first", "review", "first");
     f.put("second", "audit", "second");
@@ -1847,5 +1847,87 @@ fn update_asks_when_only_a_symlink_differs() {
     assert_eq!(
         std::fs::read_link(dir.join("README.md")).unwrap(),
         PathBuf::from("SKILL.md")
+    );
+}
+
+#[test]
+fn cross_source_rename_keeps_the_original_metadata_link_and_directory() {
+    let f = Fixture::new();
+    f.put("one", "one", "data");
+    f.commit();
+    let first = f.fetch("first");
+    let keys = first
+        .install(&f.ws, &["one".into()], &BTreeMap::new())
+        .unwrap();
+    first.cleanup();
+    let mut other = first.repository.clone();
+    other.alias = "second".into();
+    other.url = "https://example.invalid/unrelated.git".into();
+    other.save(&f.ws).unwrap();
+    deploy::apply(
+        &deploy::plan_deploy(&f.ws, &f.ws.scan().unwrap(), &keys, &["sample".into()]).unwrap(),
+    )
+    .unwrap();
+    let before = f.ws.meta.load(&keys[0]).unwrap();
+    assert!(edit::rename(&f.ws, &f.ws.scan().unwrap(), &keys[0], "repos/second/one").is_err());
+    assert_eq!(f.ws.meta.load(&keys[0]).unwrap(), before);
+    assert_eq!(
+        f.dir.join("agent/one").canonicalize().unwrap(),
+        f.ws.skill_path(&keys[0])
+    );
+    assert!(!f.ws.skill_path("repos/second/one").exists());
+}
+
+#[test]
+fn reinstall_deploys_an_existing_key_and_rejects_unselected_names() {
+    let f = Fixture::new();
+    f.put("pkg/a", "alpha", "original");
+    f.put("pkg/b", "beta", "original");
+    f.commit();
+    let url = format!("file://{}", f.repo.display());
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_skills"))
+            .arg("--root")
+            .arg(&f.ws.root)
+            .args([
+                "--json",
+                "install",
+                &url,
+                "--repo-alias",
+                "src",
+                "--select",
+                "pkg/a",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!run(&["--local-name", "pkg/b=bad"]).status.success());
+    assert!(run(&["--name", "custom"]).status.success());
+    let out = run(&["--deploy", "sample"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["installed"], serde_json::json!([]));
+    assert_eq!(
+        f.dir.join("agent/alpha").canonicalize().unwrap(),
+        f.ws.skill_path("repos/src/custom")
+    );
+    f.put("pkg/a", "alpha", "new");
+    f.commit();
+    let status = Command::new(env!("CARGO_BIN_EXE_skills"))
+        .arg("--root")
+        .arg(&f.ws.root)
+        .args(["update", "repos/src/custom", "--take", "local"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(
+        std::fs::read_to_string(f.ws.skill_path("repos/src/custom").join("SKILL.md"))
+            .unwrap()
+            .contains("new")
     );
 }

@@ -6,6 +6,7 @@
 //! inventory snapshot, refreshed after writes or watched external changes.
 
 pub mod agents;
+pub mod bundle;
 pub mod config;
 pub mod dict;
 mod file_set;
@@ -113,7 +114,19 @@ impl Workspace {
         // Rejects a layout newer than this build, e.g. after a root-sync pull.
         migration::version::read(&self.root)?;
         let Some(project) = &self.project else {
-            return config::Config::load_with_cache(&self.root, cache);
+            let mut config = config::Config::load_with_cache(&self.root, cache)?;
+            if self.root.ends_with(".agents/skills")
+                && let Some(project) = self.root.ancestors().nth(2)
+            {
+                for agent in &mut config.agents {
+                    if !agent.skills_path().is_absolute() && !agent.skills_dir.starts_with('~') {
+                        let path = project.join(&agent.skills_dir);
+                        paths::ensure_local_path(project, &path)?;
+                        agent.skills_dir = path.display().to_string();
+                    }
+                }
+            }
+            return Ok(config);
         };
         let exists = config::Config::exists(&self.root);
         let mut config = if exists {

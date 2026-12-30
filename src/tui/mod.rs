@@ -23,6 +23,8 @@ mod latency_bench;
 mod markdown;
 mod modal;
 mod name_choices;
+mod quick;
+mod reader;
 mod repository_picker;
 mod settings;
 mod sync_coordinator;
@@ -67,14 +69,14 @@ pub fn run(ws: skills::Workspace, launch_dir: Option<&std::path::Path>) -> Resul
     install_panic_hook();
     let mut terminal = enter()?;
     let gate = std::sync::Arc::new(event::InputGate::default());
-    event::spawn_input(tx.clone(), gate.clone());
-    event::spawn_ticker(tx, app.settings.interaction.tick_interval);
-
     let result = (|| -> Result<()> {
+        event::spawn_ticker(tx.clone(), app.settings.interaction.tick_interval)?;
+        event::spawn_input(tx, gate.clone())?;
         loop {
+            gate.check()?;
             draw_frame(&mut terminal, &mut app)?;
             if let Some(req) = app.take_external() {
-                gate.hold();
+                gate.hold()?;
                 leave(&mut terminal)?;
                 let outcome = app.run_external(req);
                 terminal = enter()?;
@@ -183,8 +185,12 @@ fn leave(terminal: &mut Term) -> Result<()> {
 
 /// Restore the terminal before printing a panic so the message is readable.
 fn install_panic_hook() {
+    let ui = std::thread::current().id();
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() != ui {
+            return;
+        }
         let _ = restore(&mut std::io::stdout());
         default(info);
     }));

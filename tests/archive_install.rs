@@ -396,7 +396,7 @@ fn archive_subpath_preserves_wrapper_paths_and_detects_format_from_bytes() {
             .iter()
             .any(|path| path == "/download?token=user@secret")
     );
-    assert!(!requests.iter().any(|path| path == "/download?token=user"));
+    assert!(!requests.iter().any(|path| path == "/download?token=user"||path.starts_with("/download?token=user/")));
 }
 
 #[test]
@@ -839,5 +839,60 @@ fn mixed_git_and_redirected_archive_checks_match_batch_updates() {
             .unwrap()
             .iter()
             .any(|path| path == "/download?token=changed@query")
+    );
+}
+
+#[test]
+fn git_archive_from_commit_installs_and_updates() {
+    let f = Fixture::new();
+    let repo = f.temp.path().join("source");
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        result.stdout
+    };
+    git(&["init", "-q", "-b", "main"]);
+    let archive = |body: &str| {
+        std::fs::write(repo.join("SKILL.md"), skill("review", body)).unwrap();
+        git(&["add", "SKILL.md"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            body,
+        ]);
+        git(&["archive", "--format=tar.gz", "--prefix=repo/", "HEAD"])
+    };
+    let server = HttpArchive::new(archive("v1"));
+    let url = server.url("/download/release.tar.gz");
+    let result = f.json(&[
+        "install",
+        &url,
+        "--source-name",
+        "Git tar",
+        "--repo-alias",
+        "source",
+        "--select",
+        "repo",
+    ]);
+    assert_eq!(
+        result["installed"],
+        serde_json::json!(["repos/source/review"])
+    );
+    server.replace(archive("v2"));
+    let update = f.json(&["update", "repos/source/review"]);
+    assert_eq!(update[0]["result"], "updated");
+    assert!(
+        std::fs::read_to_string(f.ws.root.join("repos/source/review/SKILL.md"))
+            .unwrap()
+            .contains("v2")
     );
 }

@@ -76,7 +76,12 @@ impl AgentsView {
             .iter()
             .map(|spans| spans.iter().map(Span::width).sum::<usize>() + 1)
             .collect();
-        let visible = pill_window(&widths, selected, &mut self.preset_offset, budget);
+        let visible = pill_window(
+            &widths,
+            selected,
+            &mut self.preset_offset,
+            budget.saturating_add(1),
+        );
         let mut spans = vec![Span::styled(
             if visible.start > 0 { "‹" } else { " " },
             ctx.settings.theme.dim(),
@@ -94,11 +99,11 @@ impl AgentsView {
                 GroupIndex::Preset(i) => query
                     .presets
                     .iter()
-                    .any(|n| n.eq_ignore_ascii_case(&self.presets[i].0.name)),
+                    .any(|n| n == &self.presets[i].0.name.to_lowercase()),
                 GroupIndex::Tag(i) => query
                     .tags
                     .iter()
-                    .any(|n| n.eq_ignore_ascii_case(&self.tags[i].name)),
+                    .any(|n| n == &self.tags[i].name.to_lowercase()),
             };
             let mut badge = rendered[index].clone();
             if active {
@@ -108,10 +113,7 @@ impl AgentsView {
                 );
             }
             if self.focus() == Focus::Filters && index == self.filter_cursor {
-                emphasize_body(
-                    &mut badge,
-                    ratatui::style::Modifier::BOLD | ratatui::style::Modifier::UNDERLINED,
-                );
+                emphasize_body(&mut badge, ratatui::style::Modifier::ITALIC);
             }
             spans.extend(badge);
 
@@ -160,7 +162,7 @@ fn toggle_filter(input: &str, key: &GroupKey) -> String {
         &query.tags
     }
     .iter()
-    .any(|name| name.eq_ignore_ascii_case(&key.name));
+    .any(|name| name == &key.name.to_lowercase());
     let mut kept: Vec<_> = tokens
         .into_iter()
         .filter(|t| !t.starts_with("preset:") && !t.starts_with("tag:") && *t != "untagged")
@@ -314,6 +316,9 @@ impl AgentsView {
         if self.focus() != Focus::Filters {
             return None;
         }
+        if matches!(k.code, KeyCode::Char('[' | ']')) {
+            return None;
+        }
         let keys = self.filter_keys();
         self.filter_cursor = self.filter_cursor.min(keys.len().saturating_sub(1));
         match k.code {
@@ -443,11 +448,30 @@ impl AgentsView {
             return vec![];
         };
         let project = self.project();
+        let mut keys = keys;
+        let total = keys.len();
+        if !full {
+            keys.retain(|key| ctx.snap.get(key).is_some_and(|r| r.status.is_present()));
+        }
+        let skipped = total - keys.len();
+        if keys.is_empty() {
+            return vec![Action::Toast(format!("Skipped {skipped} missing skills"))];
+        }
         vec![Action::deployment(Action::BatchMeta(
             Box::new({
                 let keys = keys.clone();
                 move |ws| {
-                    skills::ops::targets::set_deployed(ws, &agent, project.as_deref(), &keys, !full)
+                    let (mut message, intent) = skills::ops::targets::set_deployed(
+                        ws,
+                        &agent,
+                        project.as_deref(),
+                        &keys,
+                        !full,
+                    )?;
+                    if skipped > 0 {
+                        message.push_str(&format!(" · skipped {skipped} missing skills"));
+                    }
+                    Ok((message, intent))
                 }
             }),
             keys,
@@ -481,6 +505,9 @@ impl AgentsView {
                 _ => {}
             }
             return Some(vec![]);
+        }
+        if matches!(k.code, KeyCode::Char('[' | ']')) {
+            return None;
         }
         if self.focus() != Focus::Groups {
             return None;

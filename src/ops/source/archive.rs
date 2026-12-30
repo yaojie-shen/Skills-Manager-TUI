@@ -256,6 +256,11 @@ fn extract_tar(
     let mut remaining = byte_limit;
     for entry in archive.entries()? {
         let mut entry = entry.context("reading TAR entry")?;
+        // git archive prefixes tarballs with a commit comment. It was
+        // counted and size-checked in the raw pass and has no output path.
+        if entry.header().entry_type().is_pax_global_extensions() {
+            continue;
+        }
         let relative = safe_path(entry.path()?.as_ref())?;
         let kind = entry.header().entry_type();
         if kind.is_dir() {
@@ -964,6 +969,20 @@ mod tests {
             fs::read(work.path().join("tree/skill/resources/examples.zip")).unwrap(),
             inner
         );
+    }
+
+    #[test]
+    fn git_archive_skips_global_metadata_but_counts_it() {
+        let bytes = tar(&[
+            (
+                "pax_global_header",
+                b"14 comment=ok\n",
+                tar::EntryType::XGlobalHeader,
+            ),
+            ("SKILL.md", b"body", tar::EntryType::Regular),
+        ]);
+        extract_fixture(&bytes, MAX_EXPANDED, 2).1.unwrap();
+        assert!(extract_fixture(&bytes, MAX_EXPANDED, 1).1.is_err());
     }
 
     #[test]

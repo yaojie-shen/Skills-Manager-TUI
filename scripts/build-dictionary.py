@@ -21,6 +21,7 @@ import gzip
 import io
 import re
 import sys
+import tempfile
 import urllib.request
 import zipfile
 from collections import defaultdict
@@ -54,7 +55,13 @@ def download(url: str, dest: Path) -> Path:
     if not dest.exists():
         print(f"downloading {url} -> {dest}", file=sys.stderr)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(url, dest)
+        with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as pending:
+            partial = Path(pending.name)
+        try:
+            urllib.request.urlretrieve(url, partial)
+            partial.replace(dest)
+        finally:
+            partial.unlink(missing_ok=True)
     return dest
 
 

@@ -95,9 +95,7 @@ impl Completion {
                         .config
                         .tags
                         .iter()
-                        .filter(|t| {
-                            keys.is_none_or(|keys| t.skills.iter().any(|key| keys.contains(key)))
-                        })
+                        .filter(|_| keys.is_none())
                         .map(|t| t.name.clone()),
                 )
                 .collect(),
@@ -106,28 +104,23 @@ impl Completion {
                 .agents
                 .iter()
                 .filter(|a| {
-                    keys.is_none()
-                        || records.iter().any(|r| {
-                            r.deploy.get(&a.key).is_some_and(|state| {
-                                !matches!(
-                                    state,
-                                    skills::reconcile::DeployState::NotDeployed
-                                        | skills::reconcile::DeployState::NoAgentDir
-                                )
-                            })
-                        })
+                    records.iter().any(|r| {
+                        r.deploy.get(&a.key) == Some(&skills::reconcile::DeployState::Deployed)
+                    })
                 })
                 .map(|a| a.key.clone())
                 .collect(),
-            Some(("preset", _)) => ctx
-                .snap
-                .presets
-                .by_name
+            Some(("preset", _)) => records
                 .iter()
-                .filter(|(_, members)| {
-                    keys.is_none_or(|keys| members.skills.iter().any(|key| keys.contains(key)))
-                })
-                .map(|(name, _)| name.clone())
+                .flat_map(|r| r.presets.iter().cloned())
+                .chain(
+                    ctx.snap
+                        .presets
+                        .by_name
+                        .keys()
+                        .filter(|_| keys.is_none())
+                        .cloned(),
+                )
                 .collect(),
             Some(("source", _)) if keys.is_some() => records
                 .iter()
@@ -288,6 +281,7 @@ impl Completion {
         if self.selected >= self.offset + rows {
             self.offset = self.selected + 1 - rows;
         }
+        self.offset = self.offset.min(self.choices.len().saturating_sub(rows));
         self.rect = Rect {
             width: area.width.min(64),
             height: rows as u16 + 2,
@@ -343,14 +337,16 @@ fn candidates(token: &str, values: BTreeSet<String>) -> Vec<String> {
                     .collect(),
             )
         };
-    let query = if prefix == "repo" {
+    let query = if matches!(prefix, "repo" | "tag" | "preset") {
         skills::search::source_query_value(query)
     } else {
         query.to_owned()
     };
     let mut ranked: Vec<_> = choices
         .into_iter()
-        .filter(|value| prefix == "repo" || !value.chars().any(char::is_whitespace))
+        .filter(|value| {
+            !prefix.is_empty() || value.to_lowercase().starts_with(&query.to_lowercase())
+        })
         .filter_map(|value| score(&query, &value).map(|score| (score, value)))
         .collect();
     ranked.sort();
@@ -359,8 +355,11 @@ fn candidates(token: &str, values: BTreeSet<String>) -> Vec<String> {
         .map(|(_, value)| {
             if prefix.is_empty() {
                 value
-            } else if prefix == "repo" {
-                skills::search::source_query_token(&value)
+            } else if matches!(prefix, "repo" | "tag" | "preset") {
+                format!(
+                    "{prefix}:{}",
+                    &skills::search::source_query_token(&value)[5..]
+                )
             } else {
                 format!("{prefix}:{value}")
             }
@@ -427,9 +426,9 @@ mod tests {
         for (tags, expected, offset) in [
             ((0..12).collect::<Vec<_>>(), "tag:t08", 3),
             ((1..12).collect(), "tag:t08", 3),
-            ((1..7).collect(), "tag:t06", 3),
-            ((1..3).collect(), "tag:t02", 1),
-            ((0..12).collect(), "tag:t02", 1),
+            ((1..7).collect(), "tag:t06", 0),
+            ((1..3).collect(), "tag:t02", 0),
+            ((0..12).collect(), "tag:t02", 0),
         ] {
             ws.config.tags = tags
                 .into_iter()
@@ -700,6 +699,10 @@ mod tests {
         );
         assert_eq!(input.value(), "tag:beta ");
         assert!(!popup.active());
-        assert!(candidates("tag:", ["two words".into()].into_iter().collect()).is_empty());
+        assert_eq!(
+            candidates("tag:", ["two words".into()].into_iter().collect()),
+            [r#"tag:"two words""#]
+        );
+        assert!(candidates("state", BTreeSet::new()).is_empty());
     }
 }

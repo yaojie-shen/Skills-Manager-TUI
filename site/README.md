@@ -90,7 +90,7 @@ Equivalent local production build:
 cd site
 SITE_BASE=/Skills-Manager-TUI/ SITE_URL=https://yaojie-shen.github.io npm run build
 SITE_BASE=/Skills-Manager-TUI/ npm run check:links
-npm run preview -- --host 127.0.0.1
+SITE_BASE=/Skills-Manager-TUI/ npm run preview -- --host 127.0.0.1
 ```
 
 ## GitHub wiki
@@ -159,6 +159,6 @@ Keep English/Chinese guide coverage, warnings, commands, and defaults aligned. U
 
 ## Generated assets
 
-`src/generated/tui-captures.json` and `src/generated/hero-library-card.json` provide the site's TUI examples. Regenerate them with synthetic data when the TUI changes.
+`src/generated/tui-captures.json` and `src/generated/hero-library-card.json` provide the site's TUI examples. They are historical test fixtures. The capture program is not included. Use synthetic data when refreshing them and run `npm test` to verify cell counts and the frame hashes described in `provenance.hashInput`.
 
 Silkscreen and JetBrains Mono Nerd Font are downloaded from pinned sources during development and builds. Their checksums and licenses are recorded in `public/fonts/` and `scripts/fetch-fonts.mjs`.

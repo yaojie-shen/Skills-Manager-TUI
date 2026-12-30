@@ -105,6 +105,7 @@ pub struct Terminal {
     pub key: String,
     pub cwd: PathBuf,
     pub close_prompt: bool,
+    pub mouse_pressed: bool,
     pub content: Rect,
 }
 impl Terminal {
@@ -128,6 +129,7 @@ impl Terminal {
             key,
             cwd,
             close_prompt: false,
+            mouse_pressed: false,
             content: Rect::default(),
         })
     }
@@ -190,14 +192,29 @@ impl Terminal {
             self.close_prompt = false;
             return;
         }
-        self.send(&input::paste(text, self.parser.screen().bracketed_paste()));
+        self.parser.screen_mut().set_scrollback(0);
+        self.session
+            .write_paste(&input::paste(text, self.parser.screen().bracketed_paste()));
     }
-    pub fn on_mouse(&mut self, event: MouseEvent) {
+    pub fn on_mouse(&mut self, mut event: MouseEvent) {
+        if self.mouse_pressed
+            && !self.content.is_empty()
+            && matches!(event.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
+        {
+            event.column = event.column.clamp(self.content.x, self.content.right() - 1);
+            event.row = event.row.clamp(self.content.y, self.content.bottom() - 1);
+        }
+        if matches!(event.kind, MouseEventKind::Up(_)) {
+            self.mouse_pressed = false;
+        }
         if self.close_prompt || !self.content.contains((event.column, event.row).into()) {
             return;
         }
         let screen = self.parser.screen();
         if screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None {
+            if matches!(event.kind, MouseEventKind::Down(_)) {
+                self.mouse_pressed = true;
+            }
             self.send(&input::mouse(
                 event,
                 self.content,

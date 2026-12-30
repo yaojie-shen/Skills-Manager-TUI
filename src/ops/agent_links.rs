@@ -36,7 +36,12 @@ pub struct Plan {
 }
 
 pub fn plan(ws: &Workspace, agent: &str, name: &str, operation: Repair) -> Result<Plan> {
-    if !crate::util::valid_skill_key(name) {
+    if !crate::util::valid_skill_key(name)
+        && !(matches!(operation, Repair::Remove)
+            && std::path::Path::new(name)
+                .file_name()
+                .is_some_and(|n| n == name))
+    {
         bail!("invalid agent entry name");
     }
     let snap = ws.scan_for_links()?;
@@ -98,8 +103,16 @@ impl Plan {
     fn validate(&self, ws: &Workspace) -> Result<()> {
         self.validate_link(ws)?;
         if let Some(destination) = &self.destination {
-            SkillDoc::load(&self.target)
+            if self.target.starts_with(&ws.root) {
+                bail!("already inside the Library; use skills repair");
+            }
+            let doc = SkillDoc::load(&self.target)
                 .context("foreign target is not a valid skill; it cannot be adopted")?;
+            if doc.name != self.name
+                && fs::symlink_metadata(self.agent_directory.join(&doc.name)).is_ok()
+            {
+                bail!("declared agent name {} already exists", doc.name);
+            }
             if fs::symlink_metadata(destination).is_ok() || ws.meta.exists(&self.name) {
                 bail!(
                     "{} already exists in the skills root or metadata",
@@ -139,7 +152,22 @@ impl Plan {
                         .duration_since(std::time::UNIX_EPOCH)?
                         .as_nanos()
                 ));
-                std::os::unix::fs::symlink(destination, &temp)?;
+                let declared = SkillDoc::load(destination)?.name;
+                if declared != self.name {
+                    let link = self.agent_directory.join(&declared);
+                    std::os::unix::fs::symlink(destination, &link).with_context(|| {
+                        format!("{} was copied into the root, but linking failed", self.name)
+                    })?;
+                    self.validate_link(ws)?;
+                    fs::remove_file(&self.path)?;
+                    return Ok(format!(
+                        "adopted {} by copying; {}/{} now links to the root; external target preserved",
+                        self.name, self.agent, declared
+                    ));
+                }
+                std::os::unix::fs::symlink(destination, &temp).with_context(|| {
+                    format!("{} was copied into the root, but linking failed", self.name)
+                })?;
                 let result = self
                     .validate_link(ws)
                     .and_then(|()| fs::rename(&temp, &self.path).map_err(Into::into));

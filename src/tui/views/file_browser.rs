@@ -47,6 +47,7 @@ pub enum EntryKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
+    raw: std::ffi::OsString,
     pub name: String,
     pub kind: EntryKind,
 }
@@ -202,7 +203,7 @@ impl Browser {
                         total,
                     },
                 );
-                self.rebuild(Some(&output.path));
+                self.rebuild(None);
                 if output.path.as_os_str().is_empty() {
                     self.select_skill();
                     self.load_selected();
@@ -212,11 +213,14 @@ impl Browser {
                 self.contents.insert(output.path, content);
             }
             Err(error) => match self.entry_kind(&output.path) {
-                Some(EntryKind::Directory) | None if output.path.as_os_str().is_empty() => {
+                kind if kind == Some(EntryKind::Directory)
+                    || output.path.as_os_str().is_empty() =>
+                {
                     self.listings.insert(
                         output.path,
                         Listing {
                             entries: vec![DirEntry {
+                                raw: "directory error".into(),
                                 name: format!("Unable to read directory: {error:#}"),
                                 kind: EntryKind::File,
                             }],
@@ -285,7 +289,7 @@ impl Browser {
         };
         let omitted = shown_total.saturating_sub(visible.len());
         for (index, child) in visible.iter().enumerate() {
-            let path = directory.join(&child.name);
+            let path = directory.join(&child.raw);
             self.entries.push(TreeEntry {
                 path: path.clone(),
                 name: child.name.clone(),
@@ -298,8 +302,13 @@ impl Browser {
             }
         }
         if omitted > 0 {
+            let path = directory.join(format!("\0omitted-{omitted}"));
+            self.contents.insert(
+                path.clone(),
+                Content::Message(format!("{omitted} more entries not shown")),
+            );
             self.entries.push(TreeEntry {
-                path: directory.join(format!(".skills-omitted-{omitted}")),
+                path,
                 name: format!("… {omitted} more"),
                 depth,
                 kind: EntryKind::File,
@@ -496,6 +505,13 @@ impl Browser {
             }
             MouseEventKind::Down(MouseButton::Left) if over_tree => {
                 self.focus = Focus::Tree;
+                if event.row <= self.tree_rect.y
+                    || event.row >= self.tree_rect.bottom().saturating_sub(1)
+                    || event.column <= self.tree_rect.x
+                    || event.column >= self.tree_rect.right().saturating_sub(1)
+                {
+                    return true;
+                }
                 let row = event.row.saturating_sub(self.tree_rect.y + 1) as usize;
                 let index = self.tree_offset.saturating_add(row);
                 if index < self.entries.len() {
@@ -515,7 +531,6 @@ impl Browser {
         };
         if matches!(entry.kind, EntryKind::File | EntryKind::Symlink(_))
             && !self.contents.contains_key(&entry.path)
-            && !entry.name.starts_with("… ")
         {
             self.request(entry.path.clone(), LoadKind::File);
         }
@@ -684,7 +699,7 @@ fn content_lines(content: &Content, extension: Option<&str>, width: usize) -> Ve
                                 format!("{:>4} │ ", index + 1),
                                 Style::default().add_modifier(Modifier::DIM),
                             ),
-                            Span::raw(display_safe(line).into_owned()),
+                            Span::raw(display_safe(line).replace('\t', "    ")),
                         ])
                     })
                     .collect()
@@ -755,6 +770,7 @@ fn load_directory(root: &Path, relative: &Path) -> Result<Loaded> {
             EntryKind::File
         };
         let entry = DirEntry {
+            raw: item.file_name(),
             name: item.file_name().to_string_lossy().into_owned(),
             kind,
         };
@@ -780,14 +796,17 @@ fn load_directory(root: &Path, relative: &Path) -> Result<Loaded> {
     })
 }
 
-fn retain_best(entries: &mut BTreeMap<(u8, String, String), DirEntry>, entry: DirEntry) {
+fn retain_best(
+    entries: &mut BTreeMap<(u8, String, std::ffi::OsString), DirEntry>,
+    entry: DirEntry,
+) {
     entries.insert(sort_key(&entry), entry);
     if entries.len() > MAX_DIR_ENTRIES {
         entries.pop_last();
     }
 }
 
-fn sort_key(entry: &DirEntry) -> (u8, String, String) {
+fn sort_key(entry: &DirEntry) -> (u8, String, std::ffi::OsString) {
     let rank = if entry.name == "SKILL.md" {
         0
     } else if entry.kind == EntryKind::Directory {
@@ -795,7 +814,7 @@ fn sort_key(entry: &DirEntry) -> (u8, String, String) {
     } else {
         2
     };
-    (rank, entry.name.to_lowercase(), entry.name.clone())
+    (rank, entry.name.to_lowercase(), entry.raw.clone())
 }
 
 /// Canonical confinement prevents ordinary escapes; a concurrent parent swap
@@ -983,11 +1002,13 @@ mod tests {
         let mut entries = (0..MAX_DIR_ENTRIES)
             .map(|index| DirEntry {
                 name: format!("visible-{index:04}"),
+                raw: format!("visible-{index:04}").into(),
                 kind: EntryKind::File,
             })
             .collect::<Vec<_>>();
         entries.extend((0..MAX_DIR_ENTRIES).map(|index| DirEntry {
             name: format!(".hidden-{index:04}"),
+            raw: format!(".hidden-{index:04}").into(),
             kind: EntryKind::File,
         }));
         browser.listings.insert(
@@ -1006,7 +1027,9 @@ mod tests {
 
     #[test]
     fn stale_generation_is_ignored() {
-        let (_root, mut browser) = loaded_browser();
+        let root = fixture();
+        let mut browser = Browser::open("skill".into(), root.path().to_owned());
+        let request = browser.take_requests().pop().unwrap();
         let before = browser.entries.len();
         browser.apply(Output {
             skill_key: "skill".into(),
@@ -1019,6 +1042,9 @@ mod tests {
             }),
         });
         assert_eq!(browser.entries.len(), before);
+        assert!(browser.pending.contains_key(Path::new("")));
+        browser.apply(load(&request));
+        assert!(!browser.entries.is_empty());
     }
 
     #[test]
@@ -1129,6 +1155,11 @@ mod tests {
     #[test]
     fn bounded_text_binary_and_escape_symlink() {
         let root = fixture();
+        let large = "你".repeat(MAX_PREVIEW_BYTES / 3 + 1);
+        fs::write(root.path().join("large"), large).unwrap();
+        assert!(
+            matches!(load_file(root.path(),Path::new("large")).unwrap(),Loaded::File(Content::Text{text,truncated:true}) if text.len()==MAX_PREVIEW_BYTES/3*3)
+        );
         fs::write(root.path().join("binary"), b"x\0y").unwrap();
         let binary = Request {
             skill_key: "skill".into(),

@@ -51,6 +51,22 @@ fn representative_tui_latency() {
         for f in 0..16 {
             std::fs::write(path.join(format!("scripts/{f}.txt")), &payload).unwrap();
         }
+        // A path under repos/ alone has no upstream baseline. Supply a
+        // synthetic source without contacting a network or checking it out.
+        ws.meta
+            .save(
+                &key,
+                &skills::meta::SkillMeta {
+                    source: Some(skills::meta::Source::Git {
+                        url: format!("file://{}", temp.path().join("source").display()),
+                        branch: Some("main".into()),
+                        subpath: Some(format!("bench-{i:04}")),
+                        revision: Some("fixture".into()),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         edit::accept(&ws, &key).unwrap();
     }
     let target = ws.config.agents[0].clone();
@@ -127,5 +143,10 @@ fn representative_tui_latency() {
         start.elapsed().as_secs_f64() * 1000.0
     );
     assert!(app.snap.get(&keys[0]).is_none());
-    assert!(!target.skills_path().join("bench-0000").exists());
+    assert_eq!(
+        std::fs::symlink_metadata(target.skills_path().join("bench-0000"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
 }

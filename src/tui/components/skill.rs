@@ -188,9 +188,10 @@ impl<'a> SkillPresentation<'a> {
                 Some(EntryState::Broken { .. }) => {
                     Cow::Borrowed("the link points at something the root no longer has")
                 }
-                Some(EntryState::Foreign { target }) => {
-                    Cow::Owned(format!("links outside the root to {}", target.display()))
-                }
+                Some(EntryState::Foreign { target }) => Cow::Owned(format!(
+                    "unmanaged or invalid target to {}",
+                    target.display()
+                )),
                 Some(EntryState::AgentOnly) => Cow::Borrowed("only in this agent, not in the root"),
                 _ => Cow::Borrowed("No description"),
             });
@@ -519,6 +520,7 @@ pub fn summary_lines(markdown: &str, columns: usize) -> [String; 2] {
     if columns == 0 {
         return [String::new(), String::new()];
     }
+    let plain = skills::util::display_safe(&plain).into_owned();
     let span = Span::raw(plain.as_str());
     let mut used = 0;
     let mut end = 0;

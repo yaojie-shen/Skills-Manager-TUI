@@ -35,6 +35,13 @@ pub enum Command {
     Remove,
     Relink,
     Adopt,
+    Create,
+    NewFolder,
+    Move,
+    Test,
+    Filter,
+    Entry,
+    Index,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +50,8 @@ pub enum Target {
     Tag(String),
     Preset(String),
     Repository(String),
+    /// A Router by name; empty while none exists yet.
+    Router(String),
     Batch {
         all: Vec<String>,
         visible: Vec<String>,
@@ -289,6 +298,7 @@ impl ContextMenu {
         if rows > 0 && selected_line >= self.offset + rows {
             self.offset = selected_line + 1 - rows;
         }
+        self.offset = self.offset.min(lines.len().saturating_sub(rows));
         for (line, index) in lines.iter().enumerate().skip(self.offset).take(rows) {
             let rect = Rect::new(
                 inner.x,

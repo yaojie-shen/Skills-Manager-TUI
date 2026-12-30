@@ -209,6 +209,16 @@ impl RepositoryPicker {
             .cloned()
     }
     fn resolved_name(&self, path: &str, ctx: &Ctx) -> String {
+        if !self.selection.names.contains_key(path)
+            && let Some(record) = ctx.snap.skills.iter().find(|r| {
+                r.status == skills::reconcile::SkillStatus::Missing
+                    && r.source
+                        .as_ref()
+                        .is_some_and(|s| self.selection.fetched.repository.matches_source(s, path))
+            })
+        {
+            return record.key.rsplit('/').next().unwrap().to_owned();
+        }
         let mut paths: Vec<_> = self
             .selection
             .paths
@@ -312,7 +322,9 @@ impl RepositoryPicker {
         }
         self.candidates = candidate_snapshot(&self.selection.fetched);
         self.refilter();
-        self.update_completion(ctx);
+        if self.search_panel.completion.active() {
+            self.update_completion(ctx);
+        }
         vec![]
     }
     fn save_focused_field(&mut self, ctx: &Ctx) -> Vec<Action> {
@@ -341,6 +353,7 @@ impl RepositoryPicker {
     fn focus_local_name(&mut self, ctx: &Ctx) -> bool {
         if let Some(path) = self.selected()
             && self.selection.fetched.choices.contains(&path)
+            && !self.selection.fetched.invalid.contains_key(&path)
         {
             self.local_name = Input::with_value(&self.resolved_name(&path, ctx));
             self.focus = 3;
@@ -599,6 +612,19 @@ impl RepositoryPicker {
             super::widgets::PopupMouse::Inside => {}
             _ => return vec![],
         }
+        if self.focus == 3
+            && self.list.rows.contains(at)
+            && matches!(
+                m.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            )
+        {
+            let actions = self.save_focused_field(ctx);
+            if !actions.is_empty() {
+                return actions;
+            }
+            self.focus = 2;
+        }
         match m.kind {
             MouseEventKind::ScrollDown if self.list.rows.contains(at) => self
                 .list
@@ -622,9 +648,13 @@ impl RepositoryPicker {
                 }
                 if self.fields[2].contains(at) {
                     if self.focus != 3 {
-                        self.focus_local_name(ctx);
+                        if self.focus_local_name(ctx) {
+                            self.local_name
+                                .click(m.column.saturating_sub(self.fields[2].x));
+                        }
+                    } else {
+                        self.local_name.click(m.column);
                     }
-                    self.local_name.click(m.column);
                     return vec![];
                 }
                 if self.fields[0].contains(at) {
@@ -834,7 +864,7 @@ impl RepositoryPicker {
                 ListItem::new(Line::from(Span::styled(
                     fit(
                         &format!("{}{mark}{label}{suffix}", "  ".repeat(depth)),
-                        inner.width.saturating_sub(2) as usize,
+                        self.list.rows.width.saturating_sub(2) as usize,
                     ),
                     style,
                 )))

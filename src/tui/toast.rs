@@ -293,6 +293,7 @@ fn wrap_message(text: &str, columns: usize) -> Vec<String> {
             used = 0;
             continue;
         }
+        let glyph = if width(glyph) > columns { "…" } else { glyph };
         let cells = width(glyph);
         if used + cells > columns && !line.is_empty() {
             lines.push(std::mem::take(&mut line));

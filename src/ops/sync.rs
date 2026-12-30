@@ -16,6 +16,7 @@ static SNAPSHOT_INDEX_ID: AtomicU64 = AtomicU64::new(0);
 const EXCLUDES: &[&str] = &[
     ".skills-meta/.sync",
     ".skills-meta/.staging",
+    ".skills-meta/.bundle-cache",
     ".skills-meta/.repair-backups",
     ".skills-meta/.metadata.lock",
     ".skills-meta/backups",
@@ -27,7 +28,7 @@ pub struct Settings {
     pub branch: Option<String>,
     pub enabled: bool,
 }
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
 pub enum Mode {
     #[default]
     Sync,
@@ -231,10 +232,7 @@ fn git_with_snapshot(root: &Path, index: &Path, objects: &Path, args: &[&str]) -
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_INDEX_FILE", index)
         .env("GIT_OBJECT_DIRECTORY", objects)
-        .env(
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            root.join(".git/objects"),
-        )
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", ".git/objects")
         .output()
         .map_err(|error| anyhow!("running git: {error}"))?;
     if !output.status.success() {
@@ -264,7 +262,18 @@ pub fn worktree_snapshot(ws: &Workspace) -> Result<WorktreeSnapshot> {
     let baseline = git_with_snapshot(&ws.root, &index, &objects, &["write-tree"])?
         .trim()
         .to_owned();
-    git_with_snapshot(&ws.root, &index, &objects, &["add", "--all", "--", "."])?;
+    // A literal pathspec for an already ignored file makes git add fail.
+    // Use a glob that matches exactly the same leading dot.
+    let exclusions: Vec<_> = EXCLUDES
+        .iter()
+        .flat_map(|p| {
+            let path = format!(":(exclude,glob)[.]{}", p.trim_start_matches('.'));
+            [format!("{path}/**"), path]
+        })
+        .collect();
+    let mut args = vec!["add", "--all", "--", "."];
+    args.extend(exclusions.iter().map(String::as_str));
+    git_with_snapshot(&ws.root, &index, &objects, &args)?;
     let tree = git_with_snapshot(&ws.root, &index, &objects, &["write-tree"])?
         .trim()
         .to_owned();
@@ -303,10 +312,13 @@ pub fn status(ws: &Workspace, check_remote: bool) -> Result<Status> {
         });
     }
     repository(&ws.root)?;
-    let changes = git(&["status", "--short"], Some(&ws.root))?
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let changes = git(
+        &["--no-optional-locks", "status", "--porcelain"],
+        Some(&ws.root),
+    )?
+    .lines()
+    .map(str::to_owned)
+    .collect();
     let worktree = Some(worktree_snapshot(ws)?);
     let (ahead, behind) = if check_remote {
         compare_remote(ws, &settings)?
@@ -398,9 +410,9 @@ fn compare_remote(ws: &Workspace, settings: &Settings) -> Result<(usize, usize)>
         rebuild_cache(&cache)?;
     }
     let remote_ref = format!("refs/heads/{branch}");
-    let found = remote_has_branch(&[], None, remote, branch)?;
+    let found = remote_has_branch(&[], Some(&ws.root), "origin", branch)?;
     if !found {
-        ensure_remote_empty(&[], None, remote)?;
+        ensure_remote_empty(&[], Some(&ws.root), "origin")?;
     }
     for attempt in 0..2 {
         match update_status_cache(ws, &cache, remote, &remote_ref, found)
@@ -449,12 +461,14 @@ fn update_status_cache(
             &[
                 "--git-dir",
                 &git_dir,
+                "-c",
+                &format!("include.path={}", ws.root.join(".git/config").display()),
                 "fetch",
                 "--quiet",
                 remote,
                 &format!("+{remote_ref}:refs/heads/remote"),
             ],
-            None,
+            Some(&ws.root),
         )?;
     }
     Ok(local)
@@ -951,7 +965,10 @@ fn run_checked(
     validate_tree(ws, None)?;
     let mut report = Report {
         preview,
-        status: git(&["status", "--short"], Some(&ws.root))?,
+        status: git(
+            &["--no-optional-locks", "status", "--porcelain"],
+            Some(&ws.root),
+        )?,
         ..Default::default()
     };
     if preview {
@@ -1018,13 +1035,10 @@ fn run_checked(
     progress("Saving root changes …");
     git(&["add", "--all", "--", "."], Some(&ws.root))?;
     if let Some(expected) = expected {
-        let expected_tree = if expected.snapshot.head.is_none()
-            && !expected.snapshot.has_local_changes
-            && git(&["rev-parse", "--verify", "HEAD"], Some(&ws.root)).is_ok()
-        {
-            git(&["rev-parse", "HEAD^{tree}"], Some(&ws.root))?
-                .trim()
-                .to_owned()
+        // Attaching the first checkout adds upstream files to the
+        // previously unborn tree, possibly alongside existing local files.
+        let expected_tree = if report.pulled && expected.snapshot.head.is_none() {
+            worktree_snapshot(ws)?.tree
         } else {
             expected.snapshot.tree.clone()
         };
@@ -1062,6 +1076,7 @@ fn run_checked(
                         "-c",
                         "commit.gpgSign=false",
                         "merge",
+                        "--ff",
                         "--no-overwrite-ignore",
                         "--no-edit",
                         "--no-commit",
@@ -1081,8 +1096,11 @@ fn run_checked(
                     }
                     return Err(error);
                 }
-                if ws.root.join(".git/MERGE_HEAD").exists() {
-                    commit(ws, "Merge skills root updates")?;
+                if ws.root.join(".git/MERGE_HEAD").exists()
+                    && let Err(error) = commit(ws, "Merge skills root updates")
+                {
+                    git(&["merge","--abort"],Some(&ws.root)).with_context(||format!("merge commit failed ({error:#}) and could not be aborted; inspect Git status"))?;
+                    return Err(error);
                 }
                 report.pulled |= git(&["rev-parse", "HEAD"], Some(&ws.root))? != before;
             }
@@ -1099,7 +1117,10 @@ fn run_checked(
         )?;
         report.pushed = true;
     }
-    report.status = git(&["status", "--short"], Some(&ws.root))?;
+    report.status = git(
+        &["--no-optional-locks", "status", "--porcelain"],
+        Some(&ws.root),
+    )?;
     Ok(report)
 }
 
@@ -1230,10 +1251,14 @@ impl MutationGuard {
     }
 }
 
-struct FileGuard(Option<(PathBuf, String)>);
+struct FileGuard(Option<(PathBuf, String, std::fs::File)>);
 
 impl FileGuard {
     fn acquire(path: PathBuf, operation: &str) -> Result<Self> {
+        // Serialize stale-file replacement against concurrent acquisition.
+        // Hold the file lock until drop, even if a PID is later reused.
+        let parent = std::fs::File::open(path.parent().context("coordination directory")?)?;
+        parent.lock()?;
         for attempt in 0..2 {
             match std::fs::OpenOptions::new()
                 .write(true)
@@ -1241,7 +1266,8 @@ impl FileGuard {
                 .open(&path)
             {
                 Ok(mut file) => {
-                    let owner = format!("{}\t{operation}\n", std::process::id());
+                    file.lock()?;
+                    let owner = format!("{}\tlocked-v2\t{operation}\n", std::process::id());
                     if let Err(error) = file
                         .write_all(owner.as_bytes())
                         .and_then(|_| file.sync_all())
@@ -1251,7 +1277,7 @@ impl FileGuard {
                             format!("initializing Skills coordination lock {}", path.display())
                         });
                     }
-                    return Ok(Self(Some((path, owner))));
+                    return Ok(Self(Some((path, owner, file))));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     if attempt == 0 && stale_lock(&path) {
@@ -1265,7 +1291,7 @@ impl FileGuard {
                         .filter(|text| !text.trim().is_empty())
                         .map(|text| format!(" ({})", text.trim()))
                         .unwrap_or_default();
-                    return Err(CoordinationBusy(owner).into());
+                    return Err(CoordinationBusy(format!(" at {}{owner}", path.display())).into());
                 }
                 Err(error) => {
                     return Err(error).with_context(|| {
@@ -1279,9 +1305,18 @@ impl FileGuard {
 }
 
 fn stale_lock(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    if file.try_lock().is_err() {
+        return false;
+    }
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
+    if text.trim().is_empty() || text.split('\t').nth(1) == Some("locked-v2") {
+        return true;
+    }
     let Some(pid) = text
         .split_whitespace()
         .next()
@@ -1304,7 +1339,7 @@ fn stale_lock(path: &Path) -> bool {
 
 impl Drop for FileGuard {
     fn drop(&mut self) {
-        if let Some((path, owner)) = &self.0
+        if let Some((path, owner, _file)) = &self.0
             && std::fs::read_to_string(path).is_ok_and(|current| current == *owner)
         {
             let _ = std::fs::remove_file(path);

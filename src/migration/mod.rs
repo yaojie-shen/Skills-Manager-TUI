@@ -54,6 +54,7 @@ impl MigrationReport {
             "Original files were backed up to:".into(),
             self.backup_dir.display().to_string(),
             "This backup holds only the original files this migration changed; it is not a full snapshot.".into(),
+            "First move newly created or renamed migration files out of .skills-meta, keeping a copy.".into(),
             "To recover, copy the original files you need back into .skills-meta.".into(),
             "Copy format.toml too if this backup has one; otherwise delete .skills-meta/format.toml. Then reopen to re-run migration.".into(),
             format!(

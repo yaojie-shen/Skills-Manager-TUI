@@ -67,7 +67,7 @@ button { cursor: pointer; }
   color: var(--muted);
   line-height: 0;
 }
-.theme-toggle:hover { color: var(--accent); }
+#site-nav .theme-toggle:hover { color: var(--accent); }
 .theme-icon { width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: square; stroke-linejoin: miter; }
 :root[data-theme='light'] .theme-icon-moon,
 :root[data-theme='dark'] .theme-icon-sun { display: none; }
@@ -402,6 +402,7 @@ button { cursor: pointer; }
     outline-offset: -3px;
     background: transparent;
   }
+  .nav-ready .menu-toggle:focus-visible { outline: 3px solid var(--accent); }
   .menu-toggle span,
   .menu-toggle span::before,
   .menu-toggle span::after {

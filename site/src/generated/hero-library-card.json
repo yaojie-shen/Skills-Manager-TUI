@@ -1,6 +1,6 @@
 {
   "frame": {
-    "hash": "sha256:03955dc1b6b04b75a5eeeefeae615118c99f174870793f08e3d9f4f5ed2b86f8",
+    "hash": "sha256:a76a4d2b62530cae64cdc726cf3b2cbf5541c29d8fd2d2b1cba9824945cfa42b",
     "name": "library-card",
     "rows": [
       [
@@ -27,7 +27,7 @@
           "cells": 78,
           "fg": "reset",
           "mods": [],
-          "text": "  Tags   Presets   Agents   Repos   Health      local: ~/demo/.agents/skills  "
+          "text": "  Tags   Presets   Agents   Repos   Health             ~/demo/.agents/skills  "
         },
         {
           "bg": "reset",

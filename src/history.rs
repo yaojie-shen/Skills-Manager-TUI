@@ -90,6 +90,15 @@ pub enum Intent {
         from: String,
         to: String,
     },
+    /// One Router edit, as the whole definition on either side: members,
+    /// subdirectories, name, description and entry text. `None` is a Router
+    /// that does not exist. Like a note it goes back only while the disk
+    /// still holds what the step wrote, so an edit made by another session,
+    /// the CLI or by hand since stops it instead of being overwritten.
+    Router {
+        before: crate::bundle::State,
+        after: crate::bundle::State,
+    },
     /// Something that discarded content and so cannot be taken back. Kept so
     /// the log stays honest about everything that happened.
     OneWay {
@@ -144,6 +153,7 @@ impl Intent {
             Intent::Install { skill } => format!("installed {skill}"),
             Intent::Rename { from, to } => format!("renamed {from} to {to}"),
             Intent::PresetRename { from, to } => format!("renamed preset {from} to {to}"),
+            Intent::Router { before, after } => describe_router(before, after),
             Intent::OneWay { what } => what.clone(),
         }
     }
@@ -157,6 +167,99 @@ impl Intent {
             _ => !matches!(self, Intent::OneWay { .. }),
         }
     }
+}
+
+/// Placements without the empty subdirectories.
+fn filled(bundle: &crate::bundle::Bundle) -> Vec<(&String, &BTreeSet<String>)> {
+    let filled = bundle.branches.iter().filter(|(_, keys)| !keys.is_empty());
+    filled.collect()
+}
+
+fn describe_router(from: &crate::bundle::State, to: &crate::bundle::State) -> String {
+    match (from, to) {
+        (None, Some((b, _))) => format!("create Router {}", b.name),
+        (Some((b, _)), None) => format!("delete Router {}", b.name),
+        (Some((a, _)), Some((b, _))) if a.name != b.name => {
+            format!("rename Router {} to {}", a.name, b.name)
+        }
+        (Some((a, _)), Some((b, _))) if a.branches == b.branches => {
+            format!("change the description of Router {}", b.name)
+        }
+        (Some((a, _)), Some((b, _))) if filled(a) == filled(b) => {
+            format!("change the subdirectories of Router {}", b.name)
+        }
+        (_, Some((b, _))) => format!("change the members of Router {}", b.name),
+        (None, None) => "nothing".into(),
+    }
+}
+
+/// Run one Router write and keep the definition from both sides of it.
+/// `from` and `to` are the names before and after; `None` where the Router
+/// does not exist on that side.
+pub fn router_edit(
+    ws: &Workspace,
+    from: Option<&str>,
+    to: Option<&str>,
+    write: impl FnOnce(&Workspace) -> Result<String>,
+) -> Result<(String, Option<Intent>)> {
+    let read = |name: Option<&str>| match name {
+        Some(name) => crate::bundle::state(&ws.root, name),
+        None => Ok(None),
+    };
+    let before = read(from)?;
+    let message = write(ws)?;
+    let after = read(to)?;
+    Ok((
+        message,
+        (before != after).then_some(Intent::Router { before, after }),
+    ))
+}
+
+/// Plan taking a Router from `expect` to `want`. Links follow the directory,
+/// so a deployed Router is not renamed or removed from under them.
+fn router_plan(
+    ws: &Workspace,
+    expect: &crate::bundle::State,
+    want: &crate::bundle::State,
+) -> Result<Plan> {
+    use crate::bundle::holds;
+    let describe = describe_router(expect, want);
+    if holds(&ws.root, want, expect).unwrap_or(false) {
+        return Ok(Plan::Nothing(format!("already done: {describe}")));
+    }
+    let name = [expect, want]
+        .into_iter()
+        .flatten()
+        .map(|(b, _)| b.name.as_str())
+        .next()
+        .unwrap_or_default();
+    match holds(&ws.root, expect, want) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(Plan::Nothing(format!(
+                "Router {name} was changed since this step; left as it is"
+            )));
+        }
+        Err(e) => {
+            return Ok(Plan::Nothing(format!(
+                "Router {name}: {e:#}; left as it is"
+            )));
+        }
+    }
+    if let Some((old, _)) = expect
+        && want.as_ref().is_none_or(|(new, _)| new.name != old.name)
+        && let Some(link) = crate::ops::paired::linked(ws, &old.name).first()
+    {
+        return Ok(Plan::Nothing(format!(
+            "undeploy Router {} first · linked at {}",
+            old.name,
+            crate::paths::contract_tilde(link)
+        )));
+    }
+    Ok(Plan::Write {
+        describe,
+        apply: WriteBack::Router(Box::new((expect.clone(), want.clone()))),
+    })
 }
 
 /// `alpha and beta in claude`, counting once the list stops being worth reading.
@@ -219,11 +322,16 @@ pub enum MetaChange {
         before: Option<meta::Source>,
         after: Option<meta::Source>,
     },
-    /// A tag's `[[tags]]` entry in the config (its colour, its description)
+    /// A tag definition (its colour, its description)
     /// moved to a new name by a rename. Recorded only for a plain rename: a
     /// merge drops the old entry in favour of the target's, and moving the
     /// target's entry "back" would steal it.
     TagEntry { from: String, to: String },
+    TagDescription {
+        name: String,
+        before: Option<String>,
+        after: Option<String>,
+    },
     /// Restore a deleted definition even when it contained no skills.
     /// `document` is the file the definition was removed with, so restoring
     /// it brings back hand-written comments and key order as well.
@@ -276,6 +384,15 @@ impl MetaChange {
                 skill,
                 added: removed,
                 removed: added,
+            },
+            MetaChange::TagDescription {
+                name,
+                before,
+                after,
+            } => MetaChange::TagDescription {
+                name,
+                before: after,
+                after: before,
             },
             MetaChange::TagEntry { from, to } => MetaChange::TagEntry { from: to, to: from },
             MetaChange::TagExistence {
@@ -351,8 +468,9 @@ impl MetaChange {
             // The text goes in the line: one note looks much like another, and
             // this is what a confirmation is for.
             MetaChange::TagEntry { from, to } => {
-                format!("move the [[tags]] entry {from} to {to}")
+                format!("rename tag {from} to {to}")
             }
+            MetaChange::TagDescription { name, .. } => format!("change description of tag {name}"),
             MetaChange::TagExistence { tag, present, .. } => format!(
                 "{} tag {}",
                 if *present { "restore" } else { "remove" },
@@ -418,14 +536,19 @@ impl MetaChange {
                 Ok(match (names.contains(from), names.contains(to)) {
                     (true, false) => Fate::Ready,
                     (false, true) => Fate::Done,
-                    (false, false) => {
-                        Fate::Blocked(format!("no [[tags]] entry for {from} any more"))
-                    }
-                    (true, true) => {
-                        Fate::Blocked(format!("{to} now has a [[tags]] entry of its own"))
-                    }
+                    (false, false) => Fate::Blocked(format!("no tag {from} any more")),
+                    (true, true) => Fate::Blocked(format!("{to} is now a separate tag")),
                 })
             }
+            MetaChange::TagDescription {
+                name,
+                before,
+                after,
+            } => Ok(match ws.tags.load(name)? {
+                Some(t) if &t.description == after => Fate::Done,
+                Some(t) if &t.description == before => Fate::Ready,
+                _ => Fate::Blocked(format!("tag {name} changed since editing")),
+            }),
             MetaChange::TagExistence { tag, present, .. } => {
                 let config = Config::load(&ws.root)?;
                 Ok(
@@ -535,7 +658,7 @@ impl MetaChange {
             }
             MetaChange::TagEntry { from, to } => {
                 Config::rename_tag_entry(&ws.root, from, to)?;
-                Ok(format!("[[tags]] entry {from} moved to {to}"))
+                Ok(format!("tag {from} renamed to {to}"))
             }
             MetaChange::TagExistence {
                 tag,
@@ -554,6 +677,9 @@ impl MetaChange {
                     if *present { "restored" } else { "removed" },
                     tag.name
                 ))
+            }
+            MetaChange::TagDescription { name, after, .. } => {
+                edit::tag_description(ws, name, after.as_deref())
             }
             MetaChange::Note { skill, after, .. } => {
                 edit::note_set(ws, skill, after.as_deref())?;
@@ -658,7 +784,7 @@ fn same_tag_definition(left: &crate::config::TagConfig, right: &crate::config::T
 /// The note a skill carries now. The outer `None` is "no such skill", the inner
 /// one "no note".
 fn current_note(ws: &Workspace, skill: &str) -> Result<Option<Option<String>>> {
-    match ws.meta.load(skill).ok().flatten() {
+    match ws.meta.load(skill)? {
         Some(m) => Ok(Some(m.note)),
         None => Ok(ws.skill_path(skill).is_dir().then_some(None)),
     }
@@ -666,7 +792,7 @@ fn current_note(ws: &Workspace, skill: &str) -> Result<Option<Option<String>>> {
 
 /// The source a skill records now, with the same two layers as `current_note`.
 fn current_source(ws: &Workspace, skill: &str) -> Result<Option<Option<meta::Source>>> {
-    match ws.meta.load(skill).ok().flatten() {
+    match ws.meta.load(skill)? {
         Some(m) => Ok(Some(m.source)),
         None => Ok(ws.skill_path(skill).is_dir().then_some(None)),
     }
@@ -728,6 +854,24 @@ pub fn tag_edit(
             to: (*to).clone(),
         });
     } else {
+        for (tag, document) in ws.tags.documents()? {
+            if tag.skills.is_empty() && came.contains(&&tag.name) {
+                changes.push(MetaChange::TagExistence {
+                    tag,
+                    document,
+                    present: true,
+                });
+            } else if let Some((prior, _)) =
+                documents_before.iter().find(|(t, _)| t.name == tag.name)
+                && prior.description != tag.description
+            {
+                changes.push(MetaChange::TagDescription {
+                    name: tag.name,
+                    before: prior.description.clone(),
+                    after: tag.description,
+                });
+            }
+        }
         for (tag, document) in documents_before {
             if gone.contains(&&tag.name) {
                 changes.push(MetaChange::TagExistence {
@@ -841,7 +985,7 @@ pub fn preset_create_with(
     );
     crate::ops::require_existing_keys(ws, &skills)?;
     let mut preset = crate::preset::Preset {
-        name: name.to_string(),
+        name: crate::group_filename::normalize_name(name)?,
         description: description
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1062,16 +1206,59 @@ pub enum WriteBack {
         from: String,
         to: String,
     },
+    /// A Router to put at the second state while the disk still holds the first.
+    Router(Box<(crate::bundle::State, crate::bundle::State)>),
 }
 
 impl WriteBack {
     pub fn apply(&self, ws: &Workspace) -> Result<String> {
         match self {
-            WriteBack::Group(writes) => writes
-                .iter()
-                .map(|write| write.apply(ws))
-                .collect::<Result<Vec<_>>>()
-                .map(|messages| messages.join("; ")),
+            WriteBack::Group(writes) => {
+                for write in writes {
+                    if let Self::TargetDeployment {
+                        agent, expected, ..
+                    } = write
+                    {
+                        anyhow::ensure!(
+                            &crate::ops::targets::scan_deployed(ws, agent)? == expected,
+                            "deployment state changed for {}; refresh and retry",
+                            agent.display_name()
+                        );
+                    }
+                }
+                let mut messages = Vec::new();
+                for (i, write) in writes.iter().enumerate() {
+                    match write.apply(ws) {
+                        Ok(message) => messages.push(message),
+                        Err(error) => {
+                            let mut failures = vec![];
+                            for done in writes[..i].iter().rev() {
+                                if let Self::TargetDeployment {
+                                    agent,
+                                    project,
+                                    expected,
+                                    desired,
+                                } = done
+                                    && let Err(e) = crate::ops::targets::restore_deployed(
+                                        ws,
+                                        agent,
+                                        project.as_deref(),
+                                        desired,
+                                        expected,
+                                    )
+                                {
+                                    failures.push(format!("{}: {e:#}", agent.display_name()));
+                                }
+                            }
+                            if !failures.is_empty() {
+                                bail!("{error:#}; rollback failed: {}", failures.join(", "));
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(messages.join("; "))
+            }
             WriteBack::TargetDeployment {
                 agent,
                 project,
@@ -1098,12 +1285,35 @@ impl WriteBack {
             WriteBack::PresetRename { from, to } => {
                 preset_rename(ws, from, to).map(|(message, _)| message)
             }
+            // Checked again here: the plan was drawn before the confirmation.
+            WriteBack::Router(step) => match router_plan(ws, &step.0, &step.1)? {
+                Plan::Nothing(why) => Ok(why),
+                _ => {
+                    let (expect, want) = &**step;
+                    crate::bundle::swap(ws, expect, want)?;
+                    if let Some((bundle, _)) = want {
+                        bundle.index(&ws.root, false)?;
+                    }
+                    Ok(format!("done: {}", describe_router(expect, want)))
+                }
+            },
             WriteBack::Meta(changes) => {
                 if let Some((kind, why)) = definition_conflict(ws, changes)? {
                     return Ok(format!("{why}; related {kind} changes left as they are"));
                 }
                 let mut done = Vec::new();
+                let mut definition = false;
                 for c in changes {
+                    if definition
+                        && matches!(c, MetaChange::Tags { .. })
+                        && matches!(c.fate(ws)?, Fate::Done)
+                    {
+                        continue;
+                    }
+                    definition |= matches!(
+                        c,
+                        MetaChange::TagExistence { .. } | MetaChange::TagEntry { .. }
+                    ) && matches!(c.fate(ws)?, Fate::Ready);
                     done.push(c.apply(ws)?);
                 }
                 Ok(done.join("; "))
@@ -1282,6 +1492,7 @@ pub fn undo_plan(ws: &Workspace, snap: &Snapshot, intent: &Intent) -> Result<Pla
         }
         Intent::Rename { from, to } => rename(ws, snap, to, from),
         Intent::PresetRename { from, to } => preset_rename_plan(ws, to, from),
+        Intent::Router { before, after } => router_plan(ws, after, before),
         Intent::OneWay { what } => bail!("{what} cannot be taken back"),
     }
 }
@@ -1310,6 +1521,7 @@ pub fn redo_plan(ws: &Workspace, snap: &Snapshot, intent: &Intent) -> Result<Pla
         Intent::Install { skill } => bail!("install {skill} again to bring it back"),
         Intent::Rename { from, to } => rename(ws, snap, from, to),
         Intent::PresetRename { from, to } => preset_rename_plan(ws, from, to),
+        Intent::Router { before, after } => router_plan(ws, before, after),
         Intent::OneWay { what } => bail!("{what} cannot be redone"),
     }
 }
@@ -1372,6 +1584,14 @@ fn preset_rename_plan(ws: &Workspace, from: &str, to: &str) -> Result<Plan> {
 /// An empty plan means the tree already matches; say so rather than opening an
 /// empty confirmation.
 fn links(actions: Vec<Action>, intent: &Intent) -> Result<Plan> {
+    for action in &actions {
+        if let Action::Skip { reason, .. } = action
+            && reason != "already deployed"
+            && reason != "not deployed"
+        {
+            return Ok(Plan::Nothing(format!("blocked: {}", action.describe())));
+        }
+    }
     if actions.iter().any(|a| a.is_change()) {
         Ok(Plan::Links(actions))
     } else {
@@ -1502,6 +1722,110 @@ mod tests {
             Plan::Nothing(_)
         ));
         assert!(ws.presets.load("new").unwrap().is_some());
+    }
+
+    #[test]
+    fn router_steps_roundtrip_and_stop_at_outside_changes_and_links() {
+        use crate::bundle::{self, Bundle, Kind};
+        let tmp = crate::ops::DownloadDir::new("router-undo").unwrap();
+        let project = crate::ops::DownloadDir::new("router-undo-project").unwrap();
+        let home = project.path().to_path_buf();
+        let mut ws = Workspace::open(tmp.path()).unwrap();
+        ws.inventory_project = Some(home.clone());
+        let skill = ws.root.join("one");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: one\n---\n").unwrap();
+        let step = |intent: &Intent, undo: bool| {
+            let snap = ws.scan().unwrap();
+            let plan = if undo {
+                undo_plan(&ws, &snap, intent)
+            } else {
+                redo_plan(&ws, &snap, intent)
+            };
+            match plan.unwrap() {
+                Plan::Write { apply, .. } => apply.apply(&ws).unwrap(),
+                Plan::Nothing(why) => format!("nothing: {why}"),
+                Plan::Links(_) => unreachable!(),
+            }
+        };
+        let open = |name: &str| Bundle::open(&ws.root, name);
+        let edit = |from: Option<&str>, to: Option<&str>, change: &dyn Fn(&mut Bundle)| {
+            router_edit(&ws, from, to, |ws| {
+                let old = from.map(|name| open(name).unwrap());
+                let mut new = old
+                    .clone()
+                    .unwrap_or_else(|| Bundle::new("kit".into(), Kind::Router, "Work".into()));
+                change(&mut new);
+                new.save(ws, old.as_ref())?;
+                Ok(String::new())
+            })
+            .unwrap()
+            .1
+            .unwrap()
+        };
+
+        // Create, then one edit holding a member, an empty subdirectory and a move.
+        let created = edit(None, Some("kit"), &|_| {});
+        let filled = edit(Some("kit"), Some("kit"), &|b| {
+            b.add("docs/review", &["one".into()]);
+            b.add("empty/deep", &[]);
+        });
+        let moved = edit(Some("kit"), Some("kit"), &|b| {
+            b.move_keys("docs/review", "", &["one".into()]).unwrap();
+        });
+        assert_eq!(open("kit").unwrap().branches["docs/review"].len(), 0);
+        step(&moved, true);
+        assert_eq!(open("kit").unwrap().branches["docs/review"].len(), 1);
+        step(&filled, true);
+        assert!(open("kit").unwrap().branches.is_empty());
+        step(&filled, false);
+        assert!(open("kit").unwrap().branches.contains_key("empty/deep"));
+        assert!(step(&filled, false).contains("already done"));
+
+        // Rename and description go back together with the entry text.
+        let renamed = router_edit(&ws, Some("kit"), Some("box"), |ws| {
+            bundle::replace(ws, "kit", "box", Some("Other")).map(|_| String::new())
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        step(&renamed, true);
+        let entry = bundle::directory(&ws.root, "kit").unwrap().join("SKILL.md");
+        assert!(std::fs::read_to_string(&entry).unwrap().contains("Work"));
+        assert!(open("box").is_err());
+
+        // A change made elsewhere since stops the step; nothing is written over.
+        let mut outside = open("kit").unwrap();
+        outside.add("theirs", &[]);
+        outside.save(&ws, Some(&open("kit").unwrap())).unwrap();
+        assert!(step(&filled, true).contains("changed since"));
+        assert!(step(&renamed, false).contains("changed since"));
+        assert!(open("kit").unwrap().branches.contains_key("theirs"));
+        let kept = edit(Some("kit"), Some("kit"), &|b| {
+            b.remove_branch("theirs").unwrap();
+        });
+        std::fs::write(&entry, "---\nname: kit\ndescription: mine\n---\n").unwrap();
+        assert!(step(&kept, true).contains("changed since"));
+        assert!(std::fs::read_to_string(&entry).unwrap().contains("mine"));
+
+        // A deployed Router is not removed or renamed from under its links.
+        let deleted = router_edit(&ws, Some("kit"), None, |ws| {
+            bundle::delete(ws, "kit").map(|_| String::new())
+        })
+        .unwrap()
+        .1
+        .unwrap();
+        step(&deleted, true);
+        assert!(std::fs::read_to_string(&entry).unwrap().contains("mine"));
+        let link = home.join(".claude/skills/kit");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(entry.parent().unwrap(), &link).unwrap();
+        assert!(step(&deleted, false).contains("undeploy Router kit first"));
+        assert!(open("kit").is_ok());
+        std::fs::remove_file(&link).unwrap();
+        step(&deleted, false);
+        assert!(open("kit").is_err());
+        assert!(step(&created, true).contains("already done"));
     }
 
     #[test]

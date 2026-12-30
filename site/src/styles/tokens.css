@@ -1,6 +1,6 @@
 @font-face {
   font-family: 'Silkscreen';
-  src: url('../fonts/Silkscreen-Regular.ttf') format('truetype');
+  src: url('/fonts/Silkscreen-Regular.ttf') format('truetype');
   font-weight: 400;
   font-style: normal;
   font-display: swap;
@@ -33,7 +33,7 @@
   color-scheme: light;
 }
 
-@media (prefers-color-scheme: dark) {
+@media screen and (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
     --paper: #0d0f10;
     --panel: #17191b;
@@ -58,6 +58,7 @@
   }
 }
 
+@media screen {
 :root[data-theme='dark'] {
   --paper: #0d0f10;
   --panel: #17191b;
@@ -79,4 +80,5 @@
   --terminal-ink: #e8edf2;
   --terminal-rule: #465149;
   color-scheme: dark;
+}
 }

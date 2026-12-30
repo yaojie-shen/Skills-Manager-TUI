@@ -82,7 +82,7 @@ const IDENTITIES: &[ProductIdentity] = &[
     },
     ProductIdentity {
         key: "continue",
-        command: "continue",
+        command: "cn",
         applications: &[],
         extension: Some("continue.continue"),
     },
@@ -106,7 +106,7 @@ const IDENTITIES: &[ProductIdentity] = &[
     },
     ProductIdentity {
         key: "augment",
-        command: "augment",
+        command: "auggie",
         applications: &[],
         extension: Some("augment.vscode-augment"),
     },
@@ -257,8 +257,8 @@ fn extension_payload_matches(path: &Path, id: &str) -> bool {
     .to_lowercase();
     identity == id
         && ["main", "browser"].iter().any(|field| {
-            package[*field]
-                .as_str()
-                .is_some_and(|entry| path.join(entry).is_file())
+            package[*field].as_str().is_some_and(|entry| {
+                path.join(entry).is_file() || path.join(format!("{entry}.js")).is_file()
+            })
         })
 }

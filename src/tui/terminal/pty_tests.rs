@@ -118,7 +118,7 @@ fn canonical_cwd_resize_and_exit() {
 fn interrupt_sleep_and_background_slave_exit() {
     let (_dir, mut session) = fixture();
     output(&mut session, "PTY> ");
-    session.write(b"sleep 20\r");
+    session.write(b"sleep 100\r");
     let shell_pid = session.child.as_ref().unwrap().id() as libc::pid_t;
     // Input echo precedes job-control setup: SIGINT must target sleep, not sh.
     until(|| {
@@ -141,6 +141,13 @@ fn bounded_paste_and_hup_ignoring_reaper() {
     output(&mut session, "PTY> ");
     session.write(b"trap '' HUP; echo READY; sleep 3\r");
     output(&mut session, "READY\r\n");
+    let large = crate::tui::terminal::input::paste(&"你".repeat(super::CAPACITY), true);
+    for _ in 0..2 {
+        session.write_paste(&large);
+        assert!(session.pending.is_empty());
+        assert!(session.take_overflow());
+        assert!(!session.take_overflow());
+    }
     let start = Instant::now();
     session.write(&vec![b'x'; 200_000]);
     assert!(start.elapsed() < Duration::from_secs(1));

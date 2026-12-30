@@ -79,7 +79,8 @@ impl NameChoices {
                     summary,
                     Box::new(move |ws| pending.apply(ws, &choices)),
                 )
-                .in_background(keys.clone()),
+                .in_background(keys.clone())
+                .deployment_only(),
             )),
             Action::Toast(format!("{} selected skills await confirmation", keys.len())),
         ]
@@ -420,6 +421,7 @@ mod tests {
         });
         assert!(matches!(picker.apply().as_slice(), [Action::Error(_)]));
         picker.choose();
+        assert!(matches!(picker.apply().as_slice(), [Action::Error(_)]));
         picker.move_group(1);
         picker.list.move_by(1, picker.len());
         picker.choose();

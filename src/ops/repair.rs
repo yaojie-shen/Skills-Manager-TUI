@@ -186,6 +186,7 @@ fn analyze_snapshot(snap: &Snapshot) -> Result<RepairAnalysis> {
         if !seen_directories.insert(directory) {
             continue;
         }
+        let mut destinations = BTreeSet::new();
         for (link_name, state) in &agent.entries {
             let path = agent.skills_dir.join(link_name);
             match state {
@@ -216,7 +217,10 @@ fn analyze_snapshot(snap: &Snapshot) -> Result<RepairAnalysis> {
                     }
                     let destination = agent.skills_dir.join(name);
                     let blocked = match fs::symlink_metadata(&destination) {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            (!destinations.insert(name.to_owned()))
+                                .then(|| format!("another link is already being renamed to {name}"))
+                        }
                         Err(error) => Some(error.to_string()),
                         Ok(_) => Some(format!("{} already exists", destination.display())),
                     };
@@ -263,6 +267,16 @@ pub fn build_plan(ws: &Workspace, options: &Options) -> Result<RepairPlan> {
     let snap = ws.scan()?;
     let analysis = analyze_snapshot(&snap)?;
     let mut actions = Vec::new();
+    for (id, key) in &options.deployments {
+        ensure!(
+            analysis
+                .issues
+                .iter()
+                .any(|issue| matches!(issue,RepairIssue::Broken{id:broken,..} if broken==id)),
+            "unknown broken deployment {id}"
+        );
+        ensure!(snap.get(key).is_some(), "no such skill: {key}");
+    }
     for issue in &analysis.issues {
         match issue {
             RepairIssue::Broken {
@@ -362,10 +376,10 @@ fn validate_link(
 fn apply_action(ws: &Workspace, action: &RepairAction) -> Result<String> {
     match action {
         RepairAction::Relink {
+            skill,
             path,
             old_target,
             target,
-            skill: _,
             name,
             parent_identity,
             link_identity,
@@ -378,7 +392,7 @@ fn apply_action(ws: &Workspace, action: &RepairAction) -> Result<String> {
                 "declared skill name changed since preview"
             );
             ensure!(
-                fs::canonicalize(target)?.starts_with(&ws.root),
+                crate::repository::valid_id(skill) && ws.skill_path(skill) == *target,
                 "repair target is outside the Library"
             );
             let temporary = path.with_file_name(format!(
@@ -430,6 +444,40 @@ fn apply_action(ws: &Workspace, action: &RepairAction) -> Result<String> {
     }
 }
 
+fn unresolved(plan: &RepairPlan) -> Vec<Item> {
+    plan.analysis
+        .issues
+        .iter()
+        .filter(|issue| {
+            !plan.actions.iter().any(|a| match a {
+                RepairAction::Relink { id, .. } | RepairAction::Rename { id, .. } => {
+                    id == issue.id()
+                }
+            })
+        })
+        .map(|issue| Item {
+            skill: issue.id().to_owned(),
+            outcome: "unresolved".into(),
+            detail: match issue {
+                RepairIssue::Broken { candidates, .. } if candidates.is_empty() => {
+                    "no matching Library skill".into()
+                }
+                RepairIssue::Broken { candidates, .. } => format!(
+                    "choose one of {}",
+                    candidates
+                        .iter()
+                        .map(|c| c.key.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                RepairIssue::OutdatedName { blocked, .. } => {
+                    blocked.clone().unwrap_or_else(|| "not selected".into())
+                }
+            },
+        })
+        .collect()
+}
+
 pub fn apply_plan(ws: &Workspace, plan: &RepairPlan) -> Result<RepairResult> {
     let mut report = RepairResult {
         applied: true,
@@ -441,6 +489,7 @@ pub fn apply_plan(ws: &Workspace, plan: &RepairPlan) -> Result<RepairResult> {
             .saturating_sub(plan.actions.len()),
         ..Default::default()
     };
+    report.items = unresolved(plan);
     for action in &plan.actions {
         let (skill, id) = match action {
             RepairAction::Relink { skill, id, .. } | RepairAction::Rename { skill, id, .. } => {
@@ -483,6 +532,7 @@ pub fn run_with_options(ws: &Workspace, apply_changes: bool, options: &Options) 
                 .saturating_sub(plan.actions.len()),
             ..Default::default()
         };
+        report.items = unresolved(&plan);
         for action in plan.actions {
             let (skill, detail) = match action {
                 RepairAction::Relink {

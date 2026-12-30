@@ -1877,23 +1877,26 @@ fn actual_search_view_mouse_uses_logical_rows_for_clipped_markers_and_list_separ
         snap: &snap,
         settings: &settings,
     };
-    let mut grid = SearchView::default();
-    grid.refresh(&ctx);
-    grid.organization.grouping = GroupMode::None;
-    grid.rebuild_organization(&ctx, None);
-    grid.focus_list();
-    draw_results_buffer(&mut grid, &ctx, 60, 18);
-    grid.list_rect = Rect::new(0, 0, 60, 18);
-
+    let make_grid = || {
+        let mut grid = SearchView::default();
+        grid.refresh(&ctx);
+        grid.organization.grouping = GroupMode::None;
+        grid.rebuild_organization(&ctx, None);
+        grid.focus_list();
+        draw_results_buffer(&mut grid, &ctx, 60, 18);
+        grid.list_rect = Rect::new(0, 0, 60, 18);
+        grid
+    };
+    let mut grid = make_grid();
+    let key = grid.selected(&ctx).unwrap().key.clone();
     grid.grouped.scroll_to(1);
     let first = grid.grouped.first_skill().unwrap();
     let cell = grid.grouped.cell(first).unwrap();
     assert_eq!(grid.grouped.top_clip(first), 1);
-    let key = grid.selected(&ctx).unwrap().key.clone();
     grid.handle_mouse(click(cell.x + 2, cell.y), &ctx);
     assert_eq!(grid.checked, BTreeSet::from([key]));
 
-    grid.clear_selection();
+    let mut grid = make_grid();
     grid.grouped.scroll_to(1);
     let cell = grid.grouped.cell(first).unwrap();
     grid.handle_mouse(click(cell.x + 2, cell.y + 1), &ctx);
@@ -1902,7 +1905,7 @@ fn actual_search_view_mouse_uses_logical_rows_for_clipped_markers_and_list_separ
         "the description row below a shifted Grid marker must not toggle it"
     );
 
-    grid.clear_selection();
+    let mut grid = make_grid();
     grid.grouped.scroll_to(2);
     let cell = grid.grouped.cell(first).unwrap();
     assert_eq!(grid.grouped.top_clip(first), 2);

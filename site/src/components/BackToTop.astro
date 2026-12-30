@@ -25,23 +25,11 @@ const label = locale === 'zh-cn' ? '返回顶部' : 'Back to top';
       title.tabIndex = -1;
       title.focus({ preventScroll: true });
     };
-    const focusAtTop = () => {
-      const started = performance.now();
-      const check = () => {
-        if (scrollY <= 1) {
-          focusPageTitle();
-          return;
-        }
-        if (performance.now() - started < 3000) requestAnimationFrame(check);
-      };
-      requestAnimationFrame(check);
-    };
-
     update();
     document.addEventListener('scroll', update, { passive: true });
     button.addEventListener('click', () => {
       scrollTo({ top: 0, behavior: reduceMotion.matches ? 'auto' : 'smooth' });
-      focusAtTop();
+      focusPageTitle();
     });
   });
 </script>
@@ -65,12 +53,14 @@ const label = locale === 'zh-cn' ? '返回顶部' : 'Back to top';
     font: 400 .58rem/1 var(--font-display);
     letter-spacing: .025em;
     opacity: 0;
+    visibility: hidden;
     pointer-events: none;
     transform: translateY(.75rem);
     transition: opacity 160ms ease, transform 160ms ease, color 120ms ease, border-color 120ms ease;
   }
   .back-to-top[data-visible] {
     opacity: 1;
+    visibility: visible;
     pointer-events: auto;
     transform: none;
   }

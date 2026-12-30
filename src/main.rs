@@ -6,11 +6,6 @@ mod tui;
 use clap::Parser;
 
 fn main() {
-    // Let `skills list | head` end quietly instead of panicking on a closed pipe.
-    #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
     let args = cli::Cli::parse();
     let json = args.json;
     let result = if args.command.is_none() {
@@ -19,6 +14,12 @@ fn main() {
             tui::run(ws, project.as_deref())
         })
     } else {
+        // Closed pipes should end CLI pipelines quietly. In the TUI a
+        // clipboard helper exiting early must return a recoverable error.
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
         cli::run(args)
     };
     for warning in skills::warnings::take() {

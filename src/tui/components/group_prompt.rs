@@ -42,6 +42,7 @@ pub struct Prompt {
     shown: Vec<usize>,
     list: ListNav,
     rect: Rect,
+    field: Rect,
 }
 
 impl Prompt {
@@ -148,7 +149,9 @@ impl Prompt {
                 {
                     return Some(true);
                 }
-                self.input.click(m.column);
+                if self.field.contains((m.column, m.row).into()) {
+                    self.input.click(m.column);
+                }
             }
             _ => {}
         }
@@ -162,11 +165,13 @@ impl Prompt {
             Ask::Merge => (format!(" merge {} into ", p.name), "type to filter…"),
             Ask::Color => (format!(" colour of {} ", p.name), "a name, or #rrggbb"),
         };
-        let package = (p.identity == Kind::Preset).then(|| p.preview_preset(None));
+        let package =
+            (p.ask == Ask::Color && p.identity == Kind::Preset).then(|| p.preview_preset(None));
         let preview_height = package.as_ref().map_or(1, group::preset_card_height);
         let want =
             (p.choices.len().min(u16::MAX as usize) as u16).saturating_add(5 + preview_height);
         p.list.rows = Rect::default();
+        p.field = Rect::default();
         p.input.clear_area();
         let size = popup_size(area, PopupClass::Choice, want, (4, 4));
         let rect = size.outer;
@@ -185,8 +190,9 @@ impl Prompt {
             height: 1,
             ..inner
         };
+        p.field = field;
         p.input.render(f, field, true, placeholder, th);
-        // Preview the same identity shown on the page within the visible swatch.
+        // The swatch previews the chosen colour and badge within the available width.
         let swatch = Rect {
             y: inner.y + 1,
             height: preview_height.min(inner.height.saturating_sub(3)),
@@ -306,6 +312,7 @@ impl Prompt {
             shown,
             list,
             rect: Rect::default(),
+            field: Rect::default(),
         }
     }
 

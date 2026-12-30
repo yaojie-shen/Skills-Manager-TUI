@@ -69,7 +69,7 @@ impl ModeDescription {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum OverviewAction {
     Changes,
     Configure,
@@ -102,6 +102,7 @@ pub struct SyncPicker {
     compact_preview_rows: Option<Vec<String>>,
 }
 impl SyncPicker {
+    #[cfg(test)]
     pub fn new(ctx: &Ctx) -> anyhow::Result<Self> {
         Self::with_status(
             ctx,
@@ -123,10 +124,10 @@ impl SyncPicker {
         checking: bool,
         error: Option<String>,
     ) -> anyhow::Result<Self> {
-        let settings = status
-            .as_ref()
-            .map(|status| status.settings.clone())
-            .unwrap_or(Settings::load(ctx.ws)?);
+        let settings = match &status {
+            Some(status) => status.settings.clone(),
+            None => Settings::load(ctx.ws)?,
+        };
         let mut presentation = presentation;
         if status.is_none() {
             presentation.automatic = settings.enabled;
@@ -154,39 +155,44 @@ impl SyncPicker {
         Ok(picker)
     }
 
+    #[cfg(test)]
     pub fn preview(ctx: &Ctx, request: Request, report: Report) -> anyhow::Result<Self> {
-        let mut picker = Self::new(ctx)?;
-        picker.step = Step::Preview { request, report };
-        picker.list.first(picker.row_count());
-        Ok(picker)
+        Ok(Self::new(ctx)?.into_preview(request, report))
     }
-
-    pub fn set_status(&mut self, status: skills::ops::sync::Status, error: Option<String>) {
-        self.settings = status.settings.clone();
-        self.presentation.automatic = status.settings.enabled;
-        self.presentation.activity =
-            if status.settings.url.is_none() || status.settings.branch.is_none() {
-                SyncActivity::NotConfigured
-            } else if !status.changes.is_empty() || status.ahead > 0 || status.behind > 0 {
-                SyncActivity::Waiting
-            } else {
-                SyncActivity::Ready
-            };
-        self.presentation.detail = error.clone();
-        self.status = Some(status);
+    pub fn into_preview(mut self, request: Request, report: Report) -> Self {
+        self.step = Step::Preview { request, report };
+        self.list.first(self.row_count());
+        self
+    }
+    pub fn set_status(
+        &mut self,
+        status: Option<skills::ops::sync::Status>,
+        presentation: SyncPresentation,
+        error: Option<String>,
+    ) {
+        let action = self
+            .list
+            .selected()
+            .and_then(|i| self.actions().get(i).copied());
+        if let Some(status) = status {
+            self.settings = status.settings.clone();
+            self.status = Some(status);
+        }
+        self.presentation = presentation;
         self.checking = false;
         self.error = error;
         if matches!(self.step, Step::Overview) {
-            self.list.clamp(self.actions().len());
+            let actions = self.actions();
+            if let Some(i) = action.and_then(|old| actions.iter().position(|a| a == &old)) {
+                self.list.select(Some(i));
+            } else {
+                self.list.clamp(actions.len());
+            }
         }
     }
 
     pub fn set_checking(&mut self, checking: bool) {
         self.checking = checking;
-    }
-
-    pub fn set_error(&mut self, error: String) {
-        self.error = Some(error);
     }
 
     fn configured(&self) -> bool {
@@ -641,7 +647,8 @@ impl SyncPicker {
             Step::Changes => 6,
             Step::Disable => 7,
         };
-        if inner.width < 26 || inner.height < minimum_height {
+        let long_plan = matches!(&self.step,Step::Preview{request,..} if wrap_plan(&ModeDescription::for_mode(request.mode).plan(),inner.width.saturating_sub(2) as usize).len()>3);
+        if inner.width < 26 || inner.height < minimum_height || long_plan {
             self.draw_compact(f, inner, ctx);
             return;
         }
@@ -1085,7 +1092,18 @@ impl SyncPicker {
     fn draw_compact(&mut self, f: &mut Frame, inner: Rect, ctx: &Ctx) {
         let th = &ctx.settings.theme;
         let overview = self.actions();
-        let body = Rect::new(inner.x, inner.y, inner.width, inner.height - 1);
+        let mut body = Rect::new(inner.x, inner.y, inner.width, inner.height - 1);
+        if matches!(self.step, Step::Overview)
+            && let Some(error) = self.error.as_deref()
+            && body.height > 1
+        {
+            f.render_widget(
+                Paragraph::new(error).style(th.err()),
+                Rect::new(body.x, body.y, body.width, 1),
+            );
+            body.y += 1;
+            body.height -= 1;
+        }
         let (primary, secondary, enabled) = match &mut self.step {
             Step::Configure { fields, field } => {
                 for (i, label) in ["Remote URL", "Branch"].iter().enumerate() {
@@ -1125,6 +1143,7 @@ impl SyncPicker {
                             .map(|action| {
                                 match action {
                                     OverviewAction::Changes => "View changes",
+                                    OverviewAction::Check if self.checking => "Checking…",
                                     OverviewAction::Check => "Check remote",
                                     OverviewAction::Configure => "Configure",
                                     OverviewAction::Sync(Mode::Sync) => "Sync now",

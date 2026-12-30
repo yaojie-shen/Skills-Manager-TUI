@@ -1,5 +1,6 @@
 //! Staged agent deployment with an explicit destination scope.
 use super::components::choice_footer::{self, ChoiceEvent, ChoiceFocus};
+pub use super::quick::DeployPicker;
 use super::{
     app::{Action, Ctx, Hints},
     widgets::{Input, ListNav, PopupClass, PopupSurface, fit, popup_size, popup_too_small},
@@ -14,7 +15,7 @@ use ratatui::{
 use skills::{config::AgentConfig, ops::targets, reconcile::DeployState};
 use std::path::PathBuf;
 
-pub struct DeployPicker {
+pub struct AgentPicker {
     keys: Vec<String>,
     home: PathBuf,
     local_keys: std::collections::BTreeSet<String>,
@@ -29,15 +30,16 @@ pub struct DeployPicker {
     project_rect: Rect,
     buttons: [Rect; 2],
 }
-impl DeployPicker {
+impl AgentPicker {
     pub fn new(keys: Vec<String>, ctx: &Ctx) -> Self {
         Self::with_home(keys, ctx, skills::paths::expand_tilde("~"))
     }
     fn with_home(keys: Vec<String>, ctx: &Ctx, home: PathBuf) -> Self {
         let project = ctx
             .ws
-            .project
+            .inventory_project
             .clone()
+            .or_else(|| ctx.ws.project.clone())
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
         let mut picker = Self {
@@ -59,6 +61,11 @@ impl DeployPicker {
         picker
     }
     fn reload(&mut self, ctx: &Ctx) {
+        let staged: std::collections::BTreeMap<_, _> = self
+            .rows
+            .iter()
+            .map(|(a, _, desired)| (a.skills_path(), *desired))
+            .collect();
         self.rows.clear();
         self.error = None;
         self.resolved_project = None;
@@ -73,7 +80,14 @@ impl DeployPicker {
                 targets::all_candidates_in(ctx.ws, self.resolved_project.as_deref(), &self.home)?;
             self.local_keys = local.iter().map(|a| a.key.clone()).collect();
             let mut agents = targets::all_candidates_in(ctx.ws, None, &self.home)?;
-            agents.extend(local);
+            agents.retain(|a| !self.local_keys.contains(&a.key));
+            let global: std::collections::BTreeSet<_> = agents
+                .iter()
+                .map(|a| (targets::product_key(a).to_owned(), a.skills_path()))
+                .collect();
+            agents.extend(local.into_iter().filter(|a| {
+                !global.contains(&(targets::product_key(a).to_owned(), a.skills_path()))
+            }));
             agents.sort_by_key(|a| {
                 (
                     targets::product_key(a).to_string(),
@@ -101,7 +115,8 @@ impl DeployPicker {
                             })
                         })
                         .count();
-                    (a, count, None)
+                    let desired = staged.get(&a.skills_path()).copied().flatten();
+                    (a, count, desired)
                 })
                 .collect();
             Ok(())
@@ -112,6 +127,15 @@ impl DeployPicker {
         self.list.first(self.rows.len());
         if self.rows.is_empty() {
             self.focus = ChoiceFocus::Apply;
+        }
+    }
+    fn mark(&self, desired: Option<bool>, count: usize) -> &'static str {
+        match desired {
+            Some(true) => "[✓]",
+            Some(false) => "[ ]",
+            None if count == self.keys.len() => "[✓]",
+            None if count > 0 => "[−]",
+            None => "[ ]",
         }
     }
     fn toggle(&mut self) {
@@ -234,6 +258,9 @@ impl DeployPicker {
     }
     pub fn key(&mut self, k: KeyEvent, ctx: &Ctx) -> Vec<Action> {
         if self.editing && k.code == KeyCode::Esc {
+            if let Some(path) = &self.resolved_project {
+                self.project.set(&path.to_string_lossy());
+            }
             self.editing = false;
             return vec![];
         }
@@ -377,11 +404,7 @@ impl DeployPicker {
                 .map(|(a, count, desired)| {
                     ListItem::new(format!(
                         "{} {} {count}/{}",
-                        if desired.unwrap_or(*count == self.keys.len()) {
-                            "[✓]"
-                        } else {
-                            "[ ]"
-                        },
+                        self.mark(*desired, *count),
                         a.display_name(),
                         self.keys.len()
                     ))
@@ -398,7 +421,13 @@ impl DeployPicker {
             );
             if self.rows.is_empty() {
                 f.render_widget(
-                    Paragraph::new("No agent destinations").style(ctx.settings.theme.dim()),
+                    Paragraph::new(self.error.as_deref().unwrap_or("No agent destinations")).style(
+                        if self.error.is_some() {
+                            ctx.settings.theme.err()
+                        } else {
+                            ctx.settings.theme.dim()
+                        },
+                    ),
                     self.list.rows,
                 );
             }
@@ -464,20 +493,16 @@ impl DeployPicker {
                     targets::product_name(a)
                 };
                 previous_product = product.to_string();
-                let mark = match desired {
-                    Some(true) => "[✓]",
-                    Some(false) => "[ ]",
-                    None if *count == self.keys.len() => "[✓]",
-                    None if *count > 0 => "[−]",
-                    None => "[ ]",
-                };
+                let mark = self.mark(*desired, *count);
                 let th = &ctx.settings.theme;
-                let location = targets::location_label(
-                    a,
-                    self.resolved_project
-                        .as_deref()
-                        .unwrap_or(std::path::Path::new("")),
-                );
+                let location = if self.local_keys.contains(&a.key) {
+                    format!("Local   {}", a.skills_path().display())
+                } else {
+                    format!(
+                        "Global  {}",
+                        skills::paths::contract_tilde(&a.skills_path())
+                    )
+                };
                 ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("{mark} "),
@@ -581,7 +606,7 @@ mod tests {
                 snap: &snap,
                 settings: &settings,
             };
-            let mut picker = DeployPicker::with_home(vec![], &ctx, root.path().join("fake-home"));
+            let mut picker = AgentPicker::with_home(vec![], &ctx, root.path().join("fake-home"));
             picker.error = Some("Destination unavailable".into());
             let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
             terminal.draw(|f| picker.draw(f, f.area(), &ctx)).unwrap();
@@ -628,7 +653,7 @@ mod tests {
             },
         };
         let mut picker =
-            DeployPicker::with_home(vec!["sample".into()], &ctx, project.with_extension("home"));
+            AgentPicker::with_home(vec!["sample".into()], &ctx, project.with_extension("home"));
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert_eq!(picker.pending_count(), 0);
         picker.key(key(KeyCode::Tab), &ctx);
@@ -657,6 +682,15 @@ mod tests {
         picker.toggle();
         assert!(!project.join(".cursor").exists());
         assert_eq!(picker.rows[cursor].2, Some(true));
+        let original_path = picker.project.value().to_owned();
+        picker.editing = true;
+        picker.project.set("unconfirmed");
+        picker.key(key(KeyCode::Esc), &ctx);
+        assert_eq!(picker.project.value(), original_path);
+        picker.reload(&ctx);
+        assert_eq!(picker.rows[cursor].2, Some(true));
+        assert_ne!(picker.mark(Some(false), 1), picker.mark(None, 1));
+        picker.list.select(Some(cursor));
         picker.rect = Rect::new(10, 5, 70, 20);
         picker.list.rows = Rect::new(11, 8, 68, 12);
         let click = MouseEvent {

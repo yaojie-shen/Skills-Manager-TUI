@@ -606,5 +606,12 @@ fn git_download_and_update_prepare_do_not_need_central_staging() {
         skill_md("local-download", "v2")
     );
     assert!(!prepared.workdir.exists());
+    let other = update::prepare(&ws, &ws.scan().unwrap(), "local-download").unwrap();
+    let path = other.workdir.clone();
+    let preview = other.clone();
+    drop(other);
+    assert!(path.is_dir());
+    drop(preview);
+    assert!(!path.exists());
     assert!(f.staging_empty());
 }

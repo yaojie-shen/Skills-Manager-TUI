@@ -164,10 +164,15 @@ impl Dictionaries {
                 Some(cache) => cache.load(&path, read),
                 None => read(),
             };
-            if let Ok(Some(table)) = table
-                && !table.is_empty()
-            {
-                d.entries.push((Source::User, w.user, table));
+            match table {
+                Ok(Some(table)) if !table.is_empty() => {
+                    d.entries.push((Source::User, w.user, table))
+                }
+                Err(error) => crate::warnings::push(format!(
+                    "reading dictionary {}: {error:#}",
+                    path.display()
+                )),
+                _ => {}
             }
         }
         d
@@ -214,7 +219,8 @@ impl Dictionaries {
 
     /// Every dictionary term occurring inside a run of CJK characters, as
     /// `(matched substring, English equivalent, weight)`. Longest match first,
-    /// so `打印机驱动` expands through 打印机 before 打印.
+    /// so `打印机驱动` expands through 打印机 before 打印. A single character
+    /// expands only if it is the entire run.
     pub fn zh_terms_in(&self, run: &str) -> Vec<(String, &str, f32)> {
         let chars: Vec<char> = run.chars().collect();
         let max_len = self
@@ -225,7 +231,7 @@ impl Dictionaries {
             .unwrap_or(0)
             .min(chars.len());
         let mut out: Vec<(String, &str, f32)> = Vec::new();
-        for len in (2..=max_len).rev() {
+        for len in ((if chars.len() == 1 { 1 } else { 2 })..=max_len).rev() {
             for start in 0..=chars.len() - len {
                 let sub: String = chars[start..start + len].iter().collect();
                 for (_, weight, table) in &self.entries {
@@ -325,12 +331,19 @@ mod tests {
                 0.4,
                 Table::parse("tee\t发球区\nprinter\t打印机\n"),
             ),
+            (
+                Source::User,
+                1.0,
+                Table::parse("printer\t打印机\ncat\t猫\n"),
+            ),
         ]);
+        assert_eq!(d.zh_terms_in("猫"), [("猫".into(), "cat", 1.0)]);
+        assert_eq!(d.zh_terms_in("打印机"), [("打印机".into(), "printer", 1.0)]);
         let mut hits = d.en_to_zh("tee");
         hits.sort_by(|a, b| b.1.total_cmp(&a.1));
         assert_eq!(hits, [("受信任执行环境", 0.7), ("发球区", 0.4)]);
         // The same sense in both tables keeps the stronger weight, listed once.
-        assert_eq!(d.en_to_zh("printer"), [("打印机", 0.7)]);
+        assert_eq!(d.en_to_zh("printer"), [("打印机", 1.0)]);
     }
 
     #[test]

@@ -220,7 +220,7 @@ fn renaming_a_tag_carries_its_colour_and_merging_keeps_the_targets() {
     assert_eq!(fx.color_of("bytes").as_deref(), Some("blue"));
     assert_eq!(fx.color_of("storage"), None);
 
-    // Merging a coloured tag into one without a colour brings the colour along.
+    // Merging into an uncoloured target leaves that target uncoloured.
     assert_eq!(edit::tag_merge(&ws, "bytes", "disk").unwrap(), 1);
     assert_eq!(fx.color_of("disk"), None);
 
@@ -277,14 +277,14 @@ fn setting_a_colour_keeps_the_rest_of_the_file_as_written() {
     let storage = cfg.tags.iter().find(|t| t.name == "storage").unwrap();
     assert_eq!(storage.description.as_deref(), Some("keeps bytes"));
 
-    // An entry that would be left with only its name is dropped instead.
+    // A named empty tag survives clearing its colour.
     Config::set_tag_color(&fx.root, "paper", None).unwrap();
     assert!(
         Config::load(&fx.root)
             .unwrap()
             .tags
             .iter()
-            .all(|t| t.name != "paper")
+            .any(|t| t.name == "paper" && t.color.is_none() && t.skills.is_empty())
     );
 
     // Clearing a colour that was never set is not a write.
@@ -366,4 +366,24 @@ fn scans_use_the_explicit_config_until_the_caller_reloads_it() {
         assert!(snap.get("missing-snapshot").is_none());
         assert!(snap.agent("a").is_some());
     }
+}
+
+#[test]
+fn empty_tag_and_description_have_distinct_undo_steps() {
+    let fx = Fixture::new("undo-empty");
+    let ws = fx.ws();
+    let (_, create) = history::tag_edit(&ws, |ws| edit::tag_create(ws, "café")).unwrap();
+    let (_, change) =
+        history::tag_edit(&ws, |ws| edit::tag_description(ws, "café", Some("note"))).unwrap();
+    for intent in [change, create] {
+        let history::Plan::Write { apply, .. } =
+            history::undo_plan(&ws, &ws.scan().unwrap(), &intent.unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        apply.apply(&ws).unwrap();
+    }
+    assert!(ws.tags.load("café").unwrap().is_none());
+    assert!(edit::tag_delete(&ws, "absent").is_err());
+    assert!(edit::tag_rename(&ws, "absent", "other").is_err());
 }

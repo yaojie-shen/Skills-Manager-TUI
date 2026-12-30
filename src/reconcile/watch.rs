@@ -43,18 +43,15 @@ pub fn stamp(root: &Path, config: &Config) -> Result<Stamp> {
 }
 
 fn record(path: &Path, out: &mut Stamp) -> Result<Option<std::fs::FileType>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            let file_type = meta.file_type();
-            out.0.insert(
-                path.to_path_buf(),
-                crate::read_cache::watch_stamp(path, &meta),
-            );
-            return Ok(Some(file_type));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let file_type = meta.file_type();
+        out.0.insert(
+            path.to_path_buf(),
+            crate::read_cache::watch_stamp(path, &meta),
+        );
+        return Ok(Some(file_type));
     }
+    // A missing or inaccessible path must not suppress updates elsewhere.
     Ok(None)
 }
 

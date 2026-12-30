@@ -99,6 +99,31 @@ fn duplicate_declared_names_require_an_explicit_library_key() {
 }
 
 #[test]
+fn repair_rejects_unknown_overrides_and_lists_unresolved_links() {
+    let f = Fixture::new();
+    f.skill("printer", "printer");
+    f.broken("printer");
+    for (id, key) in [("test/printer", "typo"), ("test/typo", "printer")] {
+        assert!(
+            repair::build_plan(
+                &f.ws,
+                &repair::Options {
+                    deployments: [(id.into(), key.into())].into_iter().collect()
+                }
+            )
+            .is_err()
+        );
+    }
+    f.broken("unknown");
+    let report = repair::run(&f.ws, false).unwrap();
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|i| i.skill == "test/unknown" && i.outcome == "unresolved")
+    );
+}
+#[test]
 fn unmatched_broken_link_is_left_unchanged() {
     let f = Fixture::new();
     let old = f.broken("unknown");

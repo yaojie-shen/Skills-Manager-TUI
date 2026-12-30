@@ -146,6 +146,9 @@ impl ReposView {
         {
             return view.paste(text, ctx);
         }
+        if !self.filter.editing {
+            return vec![];
+        }
         let actions = self.filter.paste(text);
         self.refilter(ctx);
         actions
@@ -190,6 +193,9 @@ impl ReposView {
                 SkillPanelOptions::new(keys, "Source skills".into(), LayoutScope::Repositories),
                 ctx,
             );
+            if let Some(old) = self.skill_search.take() {
+                view.updates = old.updates;
+            }
             view.focus_list();
             self.skill_search = Some(view);
             self.panel_source = identity;
@@ -317,14 +323,7 @@ impl ReposView {
             .as_ref()
             .and_then(|a| ctx.snap.repositories.get(a))
         {
-            return match repo.kind {
-                skills::meta::SourceKind::Git => {
-                    crate::tui::icons::git(ctx.settings.ui.icons, &repo.url)
-                }
-                skills::meta::SourceKind::Archive => {
-                    crate::tui::icons::package(ctx.settings.ui.icons)
-                }
-            };
+            return crate::tui::icons::source_icon(ctx.settings.ui.icons, &repo.source("", None));
         }
         if ctx.settings.ui.icons == skills::config::Icons::Text {
             if project.local { "local" } else { "?" }
@@ -461,7 +460,11 @@ impl View for ReposView {
                     "Check installed skills",
                     KeyCode::Char('u'),
                     registered && !project.keys.is_empty(),
-                    "This source has no installed skills",
+                    if registered {
+                        "This source has no installed skills"
+                    } else {
+                        "This source is not registered"
+                    },
                     0,
                 ),
                 Item::new(
@@ -682,6 +685,15 @@ impl View for ReposView {
                         KeyCode::Char('x') => Command::Remove,
                         _ => Command::Source,
                     };
+                    if let Some(menu) = self.actions_menu(ctx)
+                        && let Some(reason) = menu
+                            .items
+                            .iter()
+                            .find(|item| item.command == command)
+                            .and_then(|item| item.disabled.as_ref())
+                    {
+                        return vec![Action::Error(reason.clone())];
+                    }
                     return self.context_execute(&Target::Repository(alias), command, ctx);
                 }
             }

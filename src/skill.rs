@@ -20,6 +20,17 @@ pub struct SkillDoc {
     pub external: bool,
 }
 
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.contains("--")
+}
+
 impl SkillDoc {
     pub(crate) fn load_cached(
         dir: &Path,
@@ -53,14 +64,7 @@ impl SkillDoc {
         if name.is_empty() {
             bail!("frontmatter has no `name`");
         }
-        if name.len() > 64
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            || name.starts_with('-')
-            || name.ends_with('-')
-            || name.contains("--")
-        {
+        if !valid_name(&name) {
             bail!("invalid skill name: use 1–64 lowercase letters, digits and single hyphens");
         }
         Ok(Self {
@@ -93,7 +97,7 @@ pub fn split_frontmatter(text: &str) -> Result<(std::collections::BTreeMap<Strin
     let mut closed = false;
     for (len, line) in lines {
         consumed += len;
-        if line.trim() == "---" {
+        if line.trim_end() == "---" {
             closed = true;
             break;
         }
@@ -110,12 +114,12 @@ pub fn split_frontmatter(text: &str) -> Result<(std::collections::BTreeMap<Strin
             map.insert(key, val);
             current = None;
         }
-        if line.starts_with('#') || line.trim().is_empty() {
+        if line.starts_with([' ', '\t', '#']) || line.trim().is_empty() {
             continue;
         }
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim();
-            if k.is_empty() || k.starts_with(' ') {
+            if k.is_empty() {
                 continue;
             }
             let v = v.trim();
@@ -166,6 +170,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nested_name_and_indented_delimiter_are_data() {
+        let (front,body)=split_frontmatter("---\nname: real\nparent: # comment\n  name: nested\ndescription: |\n  before\n  ---\n  after\n---\nBody").unwrap();
+        assert_eq!(front["name"], "real");
+        assert_eq!(front["description"], "before --- after");
+        assert_eq!(body, "Body");
+    }
     #[test]
     fn parses_simple_frontmatter() {
         let t = "---\nname: foo\ndescription: \"bar baz\"\n---\n# body\n";

@@ -155,7 +155,7 @@ pub struct SearchConfig {
     /// Match on word prefixes (`msgp` finds `msgpack`).
     #[serde(default = "default_true")]
     pub prefix: bool,
-    /// Typo tolerance: edit distance 1 from 4 chars, 2 from 8 chars.
+    /// Typo tolerance: edit distance 1 from 3 chars, 2 from 8 chars.
     #[serde(default = "default_true")]
     pub fuzzy: bool,
     /// Expand query words through the English/Chinese dictionaries.
@@ -360,10 +360,21 @@ impl Config {
         crate::schema::require_current(&doc, path, "config", crate::schema::CONFIG, 1)?;
         anyhow::ensure!(
             doc.get("tags").is_none() && doc.get("deploy").is_none(),
-            "config schema 2 no longer supports top-level tags or deploy in {}",
-            path.display()
+            "config schema 2 no longer supports top-level tags or deploy in {}. {}",
+            path.display(),
+            crate::schema::legacy_advice()
         );
-        toml::from_str(&doc.to_string()).with_context(invalid)
+        let config: Self = toml::from_str(&doc.to_string()).with_context(invalid)?;
+        let mut keys = std::collections::BTreeSet::new();
+        for agent in &config.agents {
+            anyhow::ensure!(
+                keys.insert(&agent.key),
+                "duplicate agent key {:?} in {}",
+                agent.key,
+                path.display()
+            );
+        }
+        Ok(config)
     }
 
     /// Validate config text with the current codec, as [`Config::load`] would.
@@ -401,7 +412,8 @@ impl Config {
             if existing.iter().any(|a| a.key == agent.key) {
                 anyhow::bail!("agent already configured: {}", agent.key);
             }
-            if doc.get("agents").is_none() {
+            // Config::save serializes an explicitly empty list as agents = [].
+            if doc.get("agents").is_none() || existing.is_empty() {
                 let mut entries = ArrayOfTables::new();
                 for a in existing {
                     entries.push(Self::agent_table(a));
@@ -662,6 +674,7 @@ impl Config {
         root: &Path,
         edit: impl FnOnce(&mut DocumentMut) -> Result<bool>,
     ) -> Result<()> {
+        let _lock = crate::meta::MetaStore::new(root).lock()?;
         let path = Self::path(root);
         let mut doc = match std::fs::read_to_string(&path) {
             Ok(text) => {
@@ -698,15 +711,12 @@ impl Config {
     }
 
     pub fn set_tag_color(root: &Path, name: &str, color: Option<&str>) -> Result<()> {
-        let name = name.to_owned();
+        let name = crate::group_filename::normalize_name(name)?;
         let color = group_color(color)?;
         Self::edit_tags(root, |tags| {
             match tags.iter_mut().find(|tag| tag.name == name) {
                 Some(tag) => {
                     tag.color = color;
-                    if tag.skills.is_empty() && tag.color.is_none() && tag.description.is_none() {
-                        tags.retain(|current| current.name != name);
-                    }
                 }
                 None if color.is_some() => tags.push(TagConfig {
                     name,
@@ -725,7 +735,11 @@ impl Config {
 
     pub fn set_tags_enabled(root: &Path, enabled: bool) -> Result<()> {
         Self::edit_document(root, |doc| {
-            doc["tags_enabled"] = value(enabled);
+            let mut replacement = toml_edit::Value::from(enabled);
+            if let Some(old) = doc.get("tags_enabled").and_then(|item| item.as_value()) {
+                *replacement.decor_mut() = old.decor().clone();
+            }
+            doc["tags_enabled"] = toml_edit::Item::Value(replacement);
             Ok(true)
         })
     }

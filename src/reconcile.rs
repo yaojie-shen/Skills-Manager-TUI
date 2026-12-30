@@ -507,11 +507,26 @@ fn scan_inventory(
                 })
             {
                 let node = node?;
+                if node.file_type().is_symlink() && node.path().join("SKILL.md").is_file() {
+                    discovered.push((
+                        node.path()
+                            .strip_prefix(root)?
+                            .to_string_lossy()
+                            .into_owned(),
+                        node.path().to_path_buf(),
+                    ));
+                    continue;
+                }
                 if !node.file_type().is_dir() {
                     continue;
                 }
-                let has_children = std::fs::read_dir(node.path())?
-                    .any(|e| e.is_ok_and(|e| e.file_type().is_ok_and(|t| t.is_dir())));
+                let has_children = std::fs::read_dir(node.path())?.any(|e| {
+                    e.is_ok_and(|e| {
+                        e.file_type().is_ok_and(|t| {
+                            t.is_dir() || (t.is_symlink() && e.path().join("SKILL.md").is_file())
+                        })
+                    })
+                });
                 if node.path().join("SKILL.md").exists() || !has_children {
                     discovered.push((
                         node.path()
@@ -748,7 +763,6 @@ fn scan_inventory(
                     && r.source
                         .as_ref()
                         .is_some_and(crate::meta::Source::is_remote)
-                    && r.baseline_hash.is_some()
                     && verification.includes(&r.key)
             })
             .map(|r| r.path.clone())
@@ -761,7 +775,7 @@ fn scan_inventory(
                 .as_ref()
                 .is_some_and(crate::meta::Source::is_remote)
     }) {
-        if verification.includes(&rec.key) && rec.baseline_hash.is_some() {
+        if verification.includes(&rec.key) {
             rec.current_hash = cached_hash(&rec.path, &mut hashes, hash);
         }
         rec.status = match (&rec.current_hash, &rec.baseline_hash) {
@@ -827,7 +841,7 @@ fn scan_inventory(
     // canonicalized at most once during reconciliation.
     let index = ScanIndex::new(&records);
     let mut agents = if parallel {
-        let (agents, agent_hashes) = scan_agents_parallel(root, &config.agents, &index)?;
+        let (agents, agent_hashes) = scan_agents_parallel(root, &config.agents, &index, &hashes)?;
         hashes.extend(agent_hashes);
         agents
     } else {
@@ -898,6 +912,7 @@ fn scan_agents_parallel(
     root: &Path,
     agents: &[AgentConfig],
     index: &ScanIndex,
+    verified: &HashMap<PathBuf, Option<String>>,
 ) -> Result<AgentScan> {
     if agents.is_empty() {
         return Ok((Vec::new(), HashMap::new()));
@@ -909,7 +924,7 @@ fn scan_agents_parallel(
             .chunks(agents.len().div_ceil(workers))
             .map(|chunk| {
                 scope.spawn(move || {
-                    let mut hashes = HashMap::new();
+                    let mut hashes = verified.clone();
                     let mut reports = Vec::with_capacity(chunk.len());
                     for agent in chunk {
                         reports.push(scan_agent(
@@ -998,7 +1013,17 @@ fn scan_agent(
         return Ok(report);
     }
     report.mode = AgentDirMode::Real;
-    for entry in std::fs::read_dir(&dir)? {
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            report.mode = AgentDirMode::ReadOnly {
+                reason: format!("cannot list {}: {e}", dir.display()),
+                resolved,
+            };
+            return Ok(report);
+        }
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
@@ -1027,6 +1052,11 @@ fn scan_agent(
                             report.documents.insert(name.clone(), document);
                         }
                         EntryState::Deployed
+                    } else if crate::bundle::directory(root, &name).is_ok_and(|dir| dir == res)
+                        && crate::bundle::Bundle::open(root, &name).is_ok()
+                    {
+                        report.deployed_targets.insert(name.clone(), res);
+                        EntryState::Deployed
                     } else if res.starts_with(root) {
                         // A managed target under a stale name is repaired explicitly.
                         EntryState::Foreign { target }
@@ -1036,21 +1066,23 @@ fn scan_agent(
                 }
             }
         } else if ft.is_dir() {
-            let central = index
-                .by_name
-                .get(name.as_str())
-                .and_then(|records| records.first())
-                .map(|(_, path)| path.clone())
-                .unwrap_or_else(|| root.join(&name));
-            if central.is_dir() {
-                let same = match (
-                    cached_hash(&central, hashes, hash),
-                    cached_hash(&p, hashes, hash),
-                ) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                };
-                EntryState::Shadow { same_content: same }
+            if let Some(records) = index.by_name.get(&name) {
+                let local = cached_hash(&p, hashes, hash);
+                let matched = records
+                    .iter()
+                    .find(|(_, path)| local.is_some() && local == cached_hash(path, hashes, hash));
+                if let Some((key, _)) = matched
+                    && let Some(Some(path)) = index.canonical_paths.get(key)
+                {
+                    report.deployed_targets.insert(name.clone(), path.clone());
+                }
+                EntryState::Shadow {
+                    same_content: matched.is_some(),
+                }
+            } else if root.join(&name).is_dir() {
+                EntryState::Shadow {
+                    same_content: false,
+                }
             } else {
                 EntryState::AgentOnly
             }
@@ -1139,7 +1171,8 @@ fn deploy_state(a: &AgentReport, record: &SkillRecord, index: &ScanIndex) -> Dep
                 Some(EntryState::Broken { .. }) => DeployState::Broken,
                 Some(EntryState::Foreign { .. }) => DeployState::Foreign,
                 Some(EntryState::Shadow { same_content }) => DeployState::Shadow {
-                    same_content: *same_content,
+                    same_content: *same_content
+                        && a.deployed_targets.get(name) == index.canonical_path(record),
                 },
                 Some(EntryState::AgentOnly) => DeployState::NotDeployed,
             }

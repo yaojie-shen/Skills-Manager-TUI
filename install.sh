@@ -209,7 +209,7 @@ ensure_path() {
             return
         fi
         if grep -F "$end_marker" "$PATH_PROFILE" >/dev/null 2>&1; then
-            tmp_profile="$PATH_PROFILE.skills.$$"
+            tmp_profile="$TMP_DIR/profile"
             awk -v begin="$begin_marker" -v end="$end_marker" -v line="$path_line" '
                 $0 == begin {
                     print begin
@@ -226,7 +226,7 @@ ensure_path() {
                 }
                 { print }
             ' "$PATH_PROFILE" > "$tmp_profile" \
-                && mv "$tmp_profile" "$PATH_PROFILE" \
+                && cat "$tmp_profile" > "$PATH_PROFILE" \
                 || die "could not update shell profile: $PATH_PROFILE"
             PATH_ACTION=updated
             return
@@ -274,7 +274,10 @@ cleanup() {
     fi
     rm -rf "$TMP_DIR"
 }
-trap cleanup 0 1 2 15
+trap cleanup 0
+trap 'exit 129' 1
+trap 'exit 130' 2
+trap 'exit 143' 15
 
 ASSET="skills-$TARGET"
 ARCHIVE_NAME="$ASSET.tar.gz"
@@ -338,6 +341,7 @@ BINARY="$TMP_DIR/$ASSET/skills"
 [ -f "$BINARY" ] || die "release archive does not contain $ASSET/skills"
 
 mkdir -p "$BIN_DIR" || die "could not create install directory: $BIN_DIR"
+BIN_DIR=$(CDPATH= cd -P -- "$BIN_DIR" && pwd) || die "could not resolve install directory: $BIN_DIR"
 ensure_path
 STAGED="$BIN_DIR/.skills.tmp.$$"
 cp "$BINARY" "$STAGED" || die "could not copy binary to $BIN_DIR"

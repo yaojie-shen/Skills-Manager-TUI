@@ -59,7 +59,13 @@ fn local_namespace_install_metadata_scan_and_removal() {
     );
     assert!(!skills::repository::valid_id("local/project/../escape"));
     edit::remove(&ws, &snap, new, false).unwrap();
-    assert!(!base.join("agent/project--example").exists());
+    assert!(!ws.skill_path(new).exists());
+    assert_eq!(
+        std::fs::symlink_metadata(base.join("agent/example"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
     assert!(!ws.skill_path(&key).exists());
     assert!(ws.meta.list_keys().unwrap().is_empty());
     assert!(base.join("source/SKILL.md").is_file());

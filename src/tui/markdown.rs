@@ -107,7 +107,7 @@ fn cells(line: &Line<'static>) -> Option<Row> {
         row.push(spans[begin..i - 1].to_vec());
         i += 1;
     }
-    Some(row)
+    (!row.is_empty()).then_some(row)
 }
 
 fn layout(rows: &[Row], width: usize, border_style: Style) -> Vec<Line<'static>> {
@@ -267,6 +267,10 @@ mod tests {
         let md =
             "# Heading\n\n**bold** and `code`\n\n```\n┌────┐\n│ hi │\n├────┤\n│ xx │\n└────┘\n```";
         assert_eq!(render(md, 8), tui_markdown::from_str(md).lines);
+        assert_eq!(render(md, 5), tui_markdown::from_str(md).lines);
+        let narrow = "```\n┌────┐\n│\n└────┘\n```";
+        assert_eq!(render(narrow, 3), tui_markdown::from_str(narrow).lines);
+        assert_eq!(render("one\r\ntwo", 20), render("one\ntwo", 20));
     }
 
     #[test]

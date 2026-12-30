@@ -281,6 +281,9 @@ impl Batch {
                 return;
             }
             self.rows[i].toggle(self.keys.len());
+            if self.kind == Kind::Presets && self.rows[i].desired == Some(false) {
+                self.rows[i].desired = None;
+            }
             self.error = None;
         }
     }
@@ -486,13 +489,15 @@ impl Batch {
             anyhow::ensure!(config.tags_enabled, "Tags are disabled");
             anyhow::ensure!(!keys.is_empty(), "No skills selected");
             anyhow::ensure!(!name.is_empty(), "Invalid tag name");
-            skills::tag::validate_name(&name)?;
             for key in &keys {
                 anyhow::ensure!(ws.skill_path(key).is_dir(), "no such skill: {key}");
             }
             history::tag_edit(ws, |ws| {
                 skills::config::Config::edit_tags(&ws.root, |tags| {
                     if !tags.iter().any(|t| t.name == name) {
+                        if !add {
+                            return;
+                        }
                         tags.push(skills::config::TagConfig {
                             name: name.clone(),
                             skills: vec![],
@@ -1176,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn tag_filter_geometry_keeps_input_and_buttons_stable_on_resize() {
+    fn tag_filter_geometry_keeps_input_and_list_stable_on_resize() {
         let tmp = skills::ops::DownloadDir::new("tag-filter-geometry").unwrap();
         skills::config::Config {
             agents: vec![],
@@ -1214,7 +1219,12 @@ mod tests {
                 term.draw(|f| batch.draw(f, Rect::new(0, 0, width, height - 2), &ctx))
                     .unwrap();
                 assert_eq!(batch.shown.len(), count);
-                let current = (batch.rect, batch.input_rect, batch.list.rows, batch.buttons);
+                let current = (batch.rect, batch.input_rect, batch.list.rows);
+                assert_eq!(
+                    batch.buttons,
+                    [Rect::default(); 2],
+                    "tag edits do not need an Apply button"
+                );
                 if let Some(expected) = geometry {
                     assert_eq!(current, expected);
                 } else {
@@ -1267,6 +1277,7 @@ mod tests {
                 _ => panic!("expected tag write"),
             })
             .collect::<Vec<_>>();
+        assert_eq!(writes.len(), 2);
         for write in writes {
             write(&ws).unwrap();
         }
@@ -1435,6 +1446,7 @@ mod tests {
             let (left, right) = caps.glyphs();
             assert!(text.contains(&format!("{left} new-tag × {right}")));
         }
+        terminal.draw(|f| batch.draw(f, f.area(), &ctx)).unwrap();
         // Only the close glyph removes a token.
         let chip = batch
             .tag_chips
@@ -1617,6 +1629,7 @@ mod tests {
         let ws = Workspace::open(&fixture.0).unwrap();
         let snap = ws.scan().unwrap();
         let path = skills::config::Config::path(&ws.root);
+        let original_tag = std::fs::read(ws.tags.path("existing")).unwrap();
         std::fs::write(&path, "tags = 42").unwrap();
         let before = std::fs::read(&path).unwrap();
         let theme = super::super::theme::Theme::default();
@@ -1639,6 +1652,10 @@ mod tests {
         };
         assert!(write(&ws).is_err());
         assert_eq!(std::fs::read(path).unwrap(), before);
+        assert_eq!(
+            std::fs::read(ws.tags.path("existing")).unwrap(),
+            original_tag
+        );
     }
     #[test]
     fn adding_to_several_presets_preserves_members_and_groups_history() {

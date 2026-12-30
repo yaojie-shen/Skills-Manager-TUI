@@ -19,7 +19,7 @@ use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
 use skills::history;
 use skills::ops::update::{self, FileChange, Prepared, Take};
 use skills::ops::{MutationScope, deploy, edit, install};
-use skills::reconcile::{AgentDirMode, EntryState, SkillStatus};
+use skills::reconcile::{AgentDirMode, DeployState, SkillStatus};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -55,6 +55,7 @@ pub enum Modal {
     DeploymentChoices(Box<super::name_choices::NameChoices>),
     HealthRepair(Box<super::views::health::RepairDialog>),
     Sync(Box<super::sync_picker::SyncPicker>),
+    AdvancedTargets(Box<super::deploy_picker::AgentPicker>),
     DeployTargets(Box<super::deploy_picker::DeployPicker>),
     PresetSkills(Box<SearchView>),
     Batch(Box<super::batch::Batch>),
@@ -98,6 +99,7 @@ pub enum Modal {
         title: String,
         lines: Vec<String>,
         write: Option<MetaFn>,
+        scroll: u16,
         background: Option<Vec<String>>,
         scope: MutationScope,
         /// Set when this confirmation is a history step.
@@ -154,6 +156,8 @@ impl Modal {
                     ..
                 }
                 | Self::Resolve { .. }
+                | Self::Repository(_)
+                | Self::HealthRepair(_)
         )
     }
 
@@ -285,6 +289,7 @@ impl Modal {
             title,
             lines,
             write: Some(write),
+            scroll: 0,
             background: None,
             scope: MutationScope::Library,
             then: None,
@@ -455,9 +460,11 @@ impl Modal {
         }
         for a in &ctx.snap.agents {
             if a.mode == AgentDirMode::Real
-                && matches!(a.entries.get(old), Some(EntryState::Deployed))
+                && let Some(record) = ctx.snap.get(old)
+                && record.deploy.get(&a.key) == Some(&DeployState::Deployed)
+                && let Some(name) = record.deployment_name()
             {
-                lines.push(format!("link       {}/{old} → {}/{new}", a.key, a.key));
+                lines.push(format!("link       {}/{name} → {new}/", a.key));
             }
         }
         for p in ctx.snap.presets.by_name.values() {
@@ -500,9 +507,7 @@ impl Modal {
     }
 
     /// Adopt an agent-owned directory into the library and leave a link at its
-    /// original location. `install::adopt` creates the library metadata/baseline.
-    /// Session undo does not cover adoption: restoring the original directory
-    /// and metadata requires a reverse plan that this action does not record.
+    /// declared name. The local skill has no baseline or session undo.
     pub fn adopt(agent: &str, name: &str, path: PathBuf) -> Self {
         let a = agent.to_string();
         Self::confirm_write(
@@ -510,11 +515,16 @@ impl Modal {
             vec![
                 format!("Adopt \"{name}\" from {agent} into the skills root?"),
                 format!("Its directory moves into the root; {agent} keeps a link to it there."),
-                "Metadata is created with the content as it stands for its baseline.".into(),
                 "Undo does not cover this.".into(),
             ],
             Box::new(move |ws| {
-                install::adopt(ws, &path, None).map(|k| format!("adopted {k} from {a}"))
+                let mut scoped = ws.clone();
+                scoped.config.agents = vec![skills::config::AgentConfig {
+                    key: a.clone(),
+                    name: a.clone(),
+                    skills_dir: path.parent().expect("agent entry").display().to_string(),
+                }];
+                install::adopt(&scoped, &path, None).map(|k| format!("adopted {k} from {a}"))
             }),
         )
         .apply_label("Adopt")
@@ -655,6 +665,17 @@ impl Modal {
         Self::PresetSkills(Box::new(SearchView::preset_members(preset, ctx)))
     }
 
+    pub fn router_members(
+        name: &str,
+        branch: &str,
+        members: std::collections::BTreeSet<String>,
+        ctx: &Ctx,
+    ) -> Self {
+        Self::PresetSkills(Box::new(SearchView::bundle_members(
+            name, branch, members, ctx,
+        )))
+    }
+
     pub fn repositories(ctx: &Ctx) -> Self {
         Self::picker(
             " sources ".into(),
@@ -776,6 +797,10 @@ impl Modal {
 
     pub fn refresh(&mut self, ctx: &Ctx) {
         match self {
+            Self::Message {
+                return_to: Some(modal),
+                ..
+            } => modal.refresh(ctx),
             Self::Repository(picker) => picker.refresh(ctx),
             Self::PresetSkills(picker) => picker.refresh(ctx),
             _ => {}
@@ -852,6 +877,7 @@ impl Modal {
             Modal::Sync(p) => p.hints(),
             Modal::Batch(p) => p.hints(),
             Modal::Repository(p) => p.hints(),
+            Modal::AdvancedTargets(p) => p.hints(),
             Modal::DeployTargets(p) => p.hints(),
             Modal::Message {
                 return_to: Some(_), ..
@@ -928,6 +954,7 @@ impl Modal {
             Self::Sync(p) => p.footer_help(),
             Self::Batch(p) => p.footer_help(),
             Self::Repository(p) => p.footer_help(),
+            Self::AdvancedTargets(p) => p.footer_help(),
             Self::DeployTargets(p) => p.footer_help(),
             Self::Input { hint, .. } => Help::new(self.hints()).detail(hint.as_str()),
             Self::Message {
@@ -970,6 +997,7 @@ impl Modal {
             Modal::Sync(p) => p.paste(text),
             Modal::Batch(picker) => picker.paste(text),
             Modal::Repository(picker) => picker.paste(text, ctx),
+            Modal::AdvancedTargets(p) => p.paste(text),
             Modal::DeployTargets(p) => p.paste(text),
             Modal::Input { input, .. } => match input.paste(text) {
                 Ok(_) => vec![],
@@ -997,9 +1025,12 @@ impl Modal {
 
     pub fn handle_key(&mut self, k: KeyEvent, ctx: &Ctx) -> Vec<Action> {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        if matches!(self, Modal::Confirm { .. } | Modal::ConfirmWrite { .. })
-            && k.modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        if matches!(
+            self,
+            Modal::Confirm { .. } | Modal::ConfirmWrite { .. } | Modal::Resolve { .. }
+        ) && k
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         {
             return vec![];
         }
@@ -1010,6 +1041,7 @@ impl Modal {
             Modal::PresetSkills(view) => view.handle_key(k, ctx),
             Modal::Batch(p) => p.key(k, ctx),
             Modal::Repository(p) => p.key(k, ctx),
+            Modal::AdvancedTargets(p) => p.key(k, ctx),
             Modal::DeployTargets(p) => p.key(k, ctx),
             Modal::Message {
                 kind: MessageKind::RepairResults | MessageKind::MigrationRecovery,
@@ -1093,6 +1125,7 @@ impl Modal {
             },
             Modal::ConfirmWrite {
                 write,
+                scroll,
                 then,
                 after,
                 btn,
@@ -1101,6 +1134,14 @@ impl Modal {
                 title,
                 ..
             } => match k.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1);
+                    vec![]
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = scroll.saturating_sub(1);
+                    vec![]
+                }
                 KeyCode::Char('y') => write
                     .take()
                     .map(|w| {
@@ -1336,6 +1377,7 @@ impl Modal {
             Modal::PresetSkills(view) => view.handle_mouse(m, ctx),
             Modal::Batch(p) => p.mouse(m, ctx),
             Modal::Repository(p) => p.mouse(m, ctx),
+            Modal::AdvancedTargets(p) => p.mouse(m, ctx),
             Modal::DeployTargets(p) => p.mouse(m, ctx),
             Modal::InstallComplete {
                 keys,
@@ -1386,6 +1428,7 @@ impl Modal {
             }
             Modal::ConfirmWrite {
                 write,
+                scroll,
                 then,
                 after,
                 background,
@@ -1395,6 +1438,10 @@ impl Modal {
                 rect,
                 ..
             } => {
+                if let Some(d) = wheel {
+                    *scroll = scroll.saturating_add_signed(d as i16);
+                    return vec![];
+                }
                 if click {
                     if btn_rects.first().is_some_and(|r| r.contains(at)) {
                         return write
@@ -1527,13 +1574,21 @@ impl Modal {
             Modal::Sync(p) => p.draw(f, area, ctx),
             Modal::Batch(p) => p.draw(f, area, ctx),
             Modal::Repository(p) => p.draw(f, area, ctx),
+            Modal::AdvancedTargets(p) => p.draw(f, area, ctx),
             Modal::DeployTargets(p) => p.draw(f, area, ctx),
             Modal::Help { scroll, rect } => {
                 let lines: Vec<Line> = HELP
                     .lines()
                     .filter(|l| {
                         ctx.settings.tags_enabled
-                            || (!l.to_lowercase().contains("tag") && !l.starts_with("  t "))
+                            || ![
+                                "  Tag composition",
+                                "  Enter / click     toggle or create a tag",
+                                "  Tab               complete an existing tag",
+                                "  Backspace         empty tag input",
+                            ]
+                            .iter()
+                            .any(|prefix| l.starts_with(prefix))
                     })
                     .map(|l| help_line(l, th))
                     .collect();
@@ -1676,6 +1731,8 @@ impl Modal {
                     ..inner
                 };
                 let ls: Vec<Line> = lines.iter().map(|l| action_line(l, th)).collect();
+                *scroll = (*scroll)
+                    .min((lines.len().min(u16::MAX as usize) as u16).saturating_sub(body.height));
                 f.render_widget(Paragraph::new(ls).scroll((*scroll, 0)), body);
                 let n_changes = lines.iter().filter(|l| !l.starts_with("skip")).count();
                 let label = format!("{apply_label} ({n_changes})");
@@ -1702,6 +1759,7 @@ impl Modal {
                 btn,
                 btn_rects,
                 rect,
+                scroll,
                 ..
             } => {
                 btn_rects.clear();
@@ -1724,8 +1782,18 @@ impl Modal {
                     popup_too_small(f, size, th);
                     return;
                 }
+                let max = height
+                    .saturating_sub(4)
+                    .saturating_sub(inner.height.saturating_sub(2));
+                *scroll = (*scroll).min(max);
+                if max > 0 {
+                    f.render_widget(
+                        Paragraph::new(format!("↑↓ {}/{}", *scroll + 1, max + 1)).style(th.dim()),
+                        Rect::new(inner.x, inner.bottom() - 2, inner.width, 1),
+                    );
+                }
                 f.render_widget(
-                    body,
+                    body.scroll((*scroll, 0)),
                     Rect {
                         height: inner.height.saturating_sub(2),
                         ..inner
@@ -2023,10 +2091,14 @@ fn write_actions(
     } else {
         action
     };
-    let mut out = vec![Action::CloseModal, action];
     if let Some(step) = then {
-        out.push(Action::Step(step));
+        let mut actions = vec![action, Action::Step(step)];
+        if let Some(after) = after {
+            actions.push(*after);
+        }
+        return vec![Action::SubmitInput(actions)];
     }
+    let mut out = vec![Action::CloseModal, action];
     if let Some(action) = after {
         out.push(*action);
     }
@@ -2109,8 +2181,8 @@ fn submit(kind: &InputKind, value: String, ctx: &Ctx) -> Vec<Action> {
             if !skills::util::valid_skill_key(name) {
                 return vec![Action::Error(format!("invalid local name: {name:?}"))];
             }
-            let new = if skill.starts_with("repos/") {
-                format!("{}/{}", skill.rsplit_once('/').unwrap().0, name)
+            let new = if let Some((parent, _)) = skill.rsplit_once('/') {
+                format!("{parent}/{name}")
             } else {
                 name.to_string()
             };
@@ -2190,10 +2262,10 @@ fn submit(kind: &InputKind, value: String, ctx: &Ctx) -> Vec<Action> {
                 return vec![];
             }
             match install::parse_ref(&reference, None, None) {
-                Ok(install::InstallRef::Local(_)) => {
+                Ok(parsed @ install::InstallRef::Local(_)) => {
                     vec![Action::Spawn(crate::tui::event::Task::Install {
                         reference,
-                        subpath: None,
+                        parsed,
                     })]
                 }
                 Ok(parsed) => vec![Action::Spawn(crate::tui::event::Task::DiscoverRepository {
@@ -2247,12 +2319,16 @@ fn submit(kind: &InputKind, value: String, ctx: &Ctx) -> Vec<Action> {
                     }),
                 )))]
             } else {
-                vec![Action::WriteMeta(Box::new(move |ws| {
-                    history::tag_edit(ws, |ws| {
-                        edit::tag_rename(ws, &old, &new)
-                            .map(|n| format!("renamed tag on {n} skill(s)"))
-                    })
-                }))]
+                let selected = new.clone();
+                vec![
+                    Action::WriteMeta(Box::new(move |ws| {
+                        history::tag_edit(ws, |ws| {
+                            edit::tag_rename(ws, &old, &new)
+                                .map(|n| format!("renamed tag on {n} skill(s)"))
+                        })
+                    })),
+                    Action::SelectTag(selected),
+                ]
             }
         }
     }
@@ -2294,7 +2370,7 @@ fn action_line<'a>(l: &'a str, th: &super::theme::Theme) -> Line<'a> {
 }
 
 fn repair_result_line<'a>(line: &'a str, th: &super::theme::Theme) -> Line<'a> {
-    if line.contains(" repaired · ") && line.contains(" unchanged · ") && line.ends_with(" failed")
+    if line.contains(" repaired · ") && line.contains(" skipped · ") && line.ends_with(" failed")
     {
         let mut spans = Vec::new();
         for (index, part) in line.split(" · ").enumerate() {
@@ -2389,9 +2465,9 @@ fn repair_result_line<'a>(line: &'a str, th: &super::theme::Theme) -> Line<'a> {
 
 fn help_line<'a>(l: &'a str, th: &super::theme::Theme) -> Line<'a> {
     if l.starts_with("  ") || l.is_empty() {
-        match l.find("  ").filter(|_| l.len() > 18) {
-            Some(_) => {
-                let (k, d) = l.split_at(18.min(l.len()));
+        match l.trim_start().find("  ") {
+            Some(end) => {
+                let (k, d) = l.split_at(l.len() - l.trim_start().len() + end);
                 Line::from(vec![Span::styled(k, th.key_hint()), Span::raw(d)])
             }
             None => Line::from(l),
@@ -2412,7 +2488,8 @@ Global
   ?                 help (outside text inputs)
   Ctrl-R            rescan      Ctrl-C  quit
   Ctrl-Z  Ctrl-Y    undo and redo the last change
-  1-6               select a tab outside text inputs; focus stays on the tab strip
+  1-7               select a tab outside text inputs; focus stays on the tab strip
+                    Router is the last tab, so the older numbers keep their tabs
   Tab / Shift-Tab   select next / previous tab (close editing dialogs first)
   Enter / Down      enter the selected tab from the tab strip
   Esc / q           return one level inside the current tab; at the tab strip, quit
@@ -2441,7 +2518,34 @@ Library
   t  d  p           selected skills: tags / deploy / add to preset
   Esc               cancel multi-select; Preset actions include selections outside the filter
   u  U              check upstream / update from upstream (Git or archive sources)
+Deployment
+  d                 Global or Local links both .agents/skills and .claude/skills
+  p  u  a           project directory / undeploy selected destination / advanced targets
+  Router            pick a Router or create one, then name a subdirectory or leave it
+                    empty for the root. Adding skills changes no deployment
+  Enter  x          open subdirectory, entry, index or member / remove member from it
+  r                 open raw SKILL.md from a skill preview
+Router
+  One entry skill that finds and loads its members on demand. Members sit at the root
+  or in subdirectories; an older Tree is a Router that already has subdirectories.
+  c                 create a Router; it may start empty
+  Enter / Right     open the Router, a subdirectory, or read a member's SKILL.md
+  e                 pick skills for the open location in a searchable multi-select list
+  n                 new empty subdirectory such as docs/review; it stays until removed
+  Space / m         mark members; v and x then act on all marked
+  v                 move members to another subdirectory; on a subdirectory, move or rename it
+  x                 remove the member or subdirectory; on the Router list, delete the Router
+  /  t              filter members here and below / test which member a task would get
+  o  i  u           read the entry SKILL.md / read the index / rebuild the index
+  b                 deploy or undeploy the entry, Global or Local
+  d  r              edit the description / rename (undeploy first; both rewrite the entry)
+  Left / Esc        clear results or marks, then parent subdirectory, list, tab strip
+  Ctrl-Z  Ctrl-Y    undo / redo a Router edit while nothing else has changed it since
+  v  arrows  y      mark, extend the selection and copy it. Without a mark, copy everything
+  Y  p              copy full Markdown / file path
+  o  s              send via OSC 52 (check paste) / save privately to a temporary file
 Tags / Presets
+  b                 deploy or bundle the selected preset
   a                 Actions for the selected group or skill
   c                 create a group
   /                 filter names on the left or skills on the right
@@ -2457,7 +2561,7 @@ Tags / Presets
 Staged selection dialogs
   Enter / Space     toggle the current list item; activate the focused button
   Tab / Shift-Tab   list → Apply → Cancel; reverse with Shift
-  Down at last item focus Apply; Up from buttons returns to the list
+  Down at last item  focus Apply; Up from buttons returns to the list
   Left / Right      switch Apply / Cancel when a button has focus
   o                 preview a skill in the member selector
   Esc / q           cancel without applying; search input and preview return first
@@ -2621,7 +2725,15 @@ mod picker_tests {
                 vec!["Preview".into()],
                 Box::new(|_| Ok("done".into())),
             ),
-            Modal::confirm("Deploy".into(), vec![]),
+            Modal::confirm(
+                "Deploy".into(),
+                vec![skills::ops::deploy::Action::Link {
+                    agent: "test".into(),
+                    skill: "sample".into(),
+                    path: "agent/sample".into(),
+                    target: "library/sample".into(),
+                }],
+            ),
             Modal::message("Message", vec!["Visible message".into()]),
             Modal::batch_tags(vec![], &ctx),
             Modal::batch_deploy(vec![], &ctx),
@@ -2657,7 +2769,7 @@ mod picker_tests {
                     .collect();
                 if width == 40 {
                     assert!(text.chars().any(char::is_alphanumeric), "blank dialog");
-                    assert!(!text.contains("Resize"));
+                    assert!(!text.contains("esize terminal"));
                 }
                 match menu {
                     Modal::Input { rect, .. }
@@ -2734,6 +2846,10 @@ mod picker_tests {
                 unreachable!()
             };
             let rects = btn_rects.clone();
+            if w >= 24 {
+                assert_eq!(rects.len(), 2);
+                assert!(rects.iter().all(|r| !r.is_empty()));
+            }
             assert!(
                 rects
                     .iter()
@@ -2997,6 +3113,32 @@ mod picker_tests {
     }
 
     #[test]
+    fn local_adoption_keeps_the_unregistered_project_link() {
+        let temp = skills::ops::DownloadDir::new("local-adoption").unwrap();
+        let library = temp.path().join("library");
+        let local = temp.path().join("project/.claude/skills/doc");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir(&library).unwrap();
+        std::fs::write(
+            local.join("SKILL.md"),
+            "---\nname: doc\ndescription: 调用\n---\n内容",
+        )
+        .unwrap();
+        let mut ws = skills::Workspace::open(&library).unwrap();
+        ws.config.agents.clear();
+        let Modal::ConfirmWrite {
+            write: Some(write), ..
+        } = Modal::adopt("local-claude", "doc", local.clone())
+        else {
+            panic!()
+        };
+        write(&ws).unwrap();
+        assert!(local.is_symlink());
+        assert_eq!(local.canonicalize().unwrap(), ws.root.join("doc"));
+        assert!(ws.config.agents.is_empty());
+    }
+
+    #[test]
     fn tag_rename_submit_reports_invalid_name() {
         let temp = skills::ops::DownloadDir::new("tag-rename-modal").unwrap();
         Config::default().save(temp.path()).unwrap();
@@ -3026,7 +3168,10 @@ mod picker_tests {
         let Action::WriteMeta(write) = actions.remove(0) else {
             panic!("expected metadata write")
         };
-        assert!(actions.is_empty());
+        assert!(
+            matches!(actions.as_slice(),[Action::SelectTag(name)] if name=="(untagged)"),
+            "selection is deferred until the write succeeds"
+        );
         assert_eq!(
             format!("{:#}", write(&ws).unwrap_err()),
             "invalid tag name \"(untagged)\": reserved for untagged skills"
@@ -3209,7 +3354,7 @@ mod picker_tests {
             assert!(!text.contains("page · Esc close"));
         }
         let mut narrow = Modal::repair_results(vec![
-            "1 repaired · 0 unchanged · 0 failed".into(),
+            "1 repaired · 0 skipped · 0 failed".into(),
             format!(
                 "REPAIRED  shared/{} → Library/repos/example/{}",
                 "long-skill-name-".repeat(4),
@@ -3389,7 +3534,15 @@ mod picker_tests {
         assert_eq!(failed.spans[0].style.fg, Some(theme.err));
         assert_eq!(failed.spans.last().unwrap().style.fg, Some(theme.err));
 
-        let summary = repair_result_line("76 repaired · 2 unchanged · 1 failed", &theme);
+        let lines = skills::ops::repair::RepairResult {
+            applied: true,
+            repaired: 76,
+            skipped: 2,
+            failed: 1,
+            ..Default::default()
+        }
+        .lines();
+        let summary = repair_result_line(&lines[0], &theme);
         assert_eq!(summary.spans[0].style.fg, Some(theme.ok));
         assert_eq!(
             summary.spans[2].style,
@@ -3398,7 +3551,7 @@ mod picker_tests {
                 .add_modifier(ratatui::style::Modifier::BOLD)
         );
         assert_eq!(summary.spans[4].style.fg, Some(theme.err));
-        let clean = repair_result_line("76 repaired · 0 unchanged · 0 failed", &theme);
+        let clean = repair_result_line("76 repaired · 0 skipped · 0 failed", &theme);
         assert_eq!(
             clean.spans[2].style,
             theme

@@ -369,6 +369,7 @@ fn popup_fixture() -> (skills::ops::DownloadDir, crate::tui::terminal::Terminal)
         key: "skill with spaces".into(),
         cwd: dir.path().canonicalize().unwrap(),
         close_prompt: false,
+        mouse_pressed: false,
         content: Rect::new(4, 4, 80, 24),
     };
     (dir, terminal)
@@ -388,7 +389,11 @@ fn terminal_acceptance_prompt_transitions_consume_paste_and_ignore_mouse() {
         modifiers: M::NONE,
     });
     assert!(terminal.close_prompt, "mouse dismissed close prompt");
-    terminal.on_paste("exit\n");
+    read_until(&mut terminal.session, "TEST> ");
+    terminal.on_paste("touch pasted-by-mistake\n");
+    terminal.session.write(b"echo CHECKED\r");
+    read_until(&mut terminal.session, "CHECKED\r\nTEST> ");
+    assert!(!_dir.path().join("pasted-by-mistake").exists());
     assert!(!terminal.close_prompt);
     for key in [
         KeyCode::Char('n'),

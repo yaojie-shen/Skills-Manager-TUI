@@ -61,7 +61,7 @@ impl Section {
         (width(self.title()) + icon_width + 2) as u16
     }
 
-    fn shifted(self, delta: i32, grouping: GroupMode, searching: bool, tags_enabled: bool) -> Self {
+    fn shifted(self, delta: i32, rows: &[MenuRow]) -> Self {
         let index = Self::ALL
             .iter()
             .position(|section| *section == self)
@@ -69,15 +69,16 @@ impl Section {
         for distance in 1..=Self::ALL.len() {
             let candidate = Self::ALL
                 [(index + delta * distance as i32).rem_euclid(Self::ALL.len() as i32) as usize];
-            if candidate.enabled(grouping, searching, tags_enabled) {
+            if candidate.enabled(rows) {
                 return candidate;
             }
         }
         self
     }
 
-    fn enabled(self, grouping: GroupMode, searching: bool, tags_enabled: bool) -> bool {
-        self != Self::Order || grouping.effective(searching, tags_enabled) != GroupMode::None
+    fn enabled(self, rows: &[MenuRow]) -> bool {
+        rows.iter()
+            .any(|row| row.enabled && row.choice.section() == self)
     }
 }
 
@@ -152,13 +153,13 @@ impl ViewMenu {
         searching: bool,
     ) {
         self.open = true;
-        self.section = if section.enabled(grouping, searching, tags_enabled) {
+        let rows = menu_rows(layout, grouping, sorting, order, tags_enabled, searching);
+        self.section = if section.enabled(&rows) {
             section
         } else {
             Section::Layout
         };
         self.offset = 0;
-        let rows = menu_rows(layout, grouping, sorting, order, tags_enabled, searching);
         self.select_default(&rows);
     }
 
@@ -170,7 +171,6 @@ impl ViewMenu {
     }
 
     pub(crate) fn key(&mut self, key: KeyEvent, rows: &[MenuRow]) -> Event {
-        let previous = self.selected;
         match key.code {
             KeyCode::Esc | KeyCode::F(2) => {
                 self.close();
@@ -236,13 +236,10 @@ impl ViewMenu {
             }
             _ => return Event::Stay,
         }
-        self.selection_change(previous, rows)
+        self.selection_change(rows)
     }
 
-    fn selection_change(&self, previous: usize, rows: &[MenuRow]) -> Event {
-        if self.selected == previous {
-            return Event::Stay;
-        }
+    fn selection_change(&self, rows: &[MenuRow]) -> Event {
         rows.get(self.selected)
             .filter(|row| row.enabled && !row.current && row.choice.section() == self.section)
             .map_or(Event::Stay, |row| Event::Change(row.choice))
@@ -267,12 +264,7 @@ impl ViewMenu {
     }
 
     fn switch_section(&mut self, delta: i32, rows: &[MenuRow]) {
-        let grouping = grouping(rows);
-        let searching = relevance_enabled(rows);
-        let tags_enabled = tag_available(rows);
-        self.section = self
-            .section
-            .shifted(delta, grouping, searching, tags_enabled);
+        self.section = self.section.shifted(delta, rows);
         self.offset = 0;
         self.select_default(rows);
     }
@@ -300,20 +292,20 @@ impl ViewMenu {
             _ => return Event::Stay,
         }
         let point = (event.column, event.row).into();
-        let previous = self.selected;
+
         if matches!(event.kind, MouseEventKind::ScrollUp) {
             if !self.rect.contains(point) {
                 return Event::Stay;
             }
             self.move_by(-1, rows);
-            return self.selection_change(previous, rows);
+            return self.selection_change(rows);
         }
         if matches!(event.kind, MouseEventKind::ScrollDown) {
             if !self.rect.contains(point) {
                 return Event::Stay;
             }
             self.move_by(1, rows);
-            return self.selection_change(previous, rows);
+            return self.selection_change(rows);
         }
         let MouseEventKind::Down(button) = event.kind else {
             return Event::Stay;
@@ -326,10 +318,7 @@ impl ViewMenu {
             return Event::Stay;
         }
         if let Some((_, section)) = self.tab_rects.iter().find(|(rect, _)| rect.contains(point)) {
-            let grouping = grouping(rows);
-            let searching = relevance_enabled(rows);
-            let tags_enabled = tag_available(rows);
-            if !section.enabled(grouping, searching, tags_enabled) {
+            if !section.enabled(rows) {
                 return Event::Stay;
             }
             self.section = *section;
@@ -347,7 +336,7 @@ impl ViewMenu {
             return Event::Stay;
         };
         self.selected = *index;
-        self.selection_change(previous, rows)
+        self.selection_change(rows)
     }
 
     pub(crate) fn draw(
@@ -440,15 +429,13 @@ impl ViewMenu {
             self.draw_compact_tabs(frame, area, rows, theme, icons);
             return;
         }
-        let grouping = grouping(rows);
-        let searching = relevance_enabled(rows);
-        let tags_enabled = tag_available(rows);
+
         let mut x = area.x;
         for section in Section::ALL {
             let tab_width = section.tab_width(icons);
             let rect = Rect::new(x, area.y, tab_width, 1);
             if !rect.is_empty() {
-                let enabled = section.enabled(grouping, searching, tags_enabled);
+                let enabled = section.enabled(rows);
                 let active = section == self.section;
                 let base = if active {
                     theme.selected()
@@ -505,11 +492,9 @@ impl ViewMenu {
             area.width.saturating_sub(arrow_width * 2),
             1,
         );
-        let grouping = grouping(rows);
-        let searching = relevance_enabled(rows);
-        let tags_enabled = tag_available(rows);
-        let previous_section = self.section.shifted(-1, grouping, searching, tags_enabled);
-        let next_section = self.section.shifted(1, grouping, searching, tags_enabled);
+
+        let previous_section = self.section.shifted(-1, rows);
+        let next_section = self.section.shifted(1, rows);
         frame.render_widget(
             Paragraph::new(Span::styled(
                 if previous.width >= 3 { " ‹ " } else { "‹" },
@@ -712,25 +697,6 @@ pub(crate) fn menu_rows(
         });
     }
     rows
-}
-
-fn grouping(rows: &[MenuRow]) -> GroupMode {
-    rows.iter()
-        .find_map(|row| match row.choice {
-            Choice::Group(value) if row.current => Some(value),
-            _ => None,
-        })
-        .unwrap_or(GroupMode::Auto)
-}
-
-fn relevance_enabled(rows: &[MenuRow]) -> bool {
-    rows.iter()
-        .any(|row| matches!(row.choice, Choice::Sort(SortMode::Relevance)) && row.enabled)
-}
-
-fn tag_available(rows: &[MenuRow]) -> bool {
-    rows.iter()
-        .any(|row| matches!(row.choice, Choice::Group(GroupMode::Tag)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

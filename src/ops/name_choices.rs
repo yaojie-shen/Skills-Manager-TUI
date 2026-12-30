@@ -46,6 +46,24 @@ fn fingerprint(path: &std::path::Path) -> Result<String> {
     let link = std::fs::read_link(path).ok();
     Ok(format!("{:?}:{}", link, crate::hash::hash_directory(path)?))
 }
+fn restore_archives(moved: &[(PathBuf, PathBuf)]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (original, archive) in moved.iter().rev() {
+        match original.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(error) = std::fs::rename(archive, original) {
+                    failures.push(format!("archive kept at {}: {error}", archive.display()));
+                }
+            }
+            _ => failures.push(format!(
+                "cannot restore {}; archive kept at {}",
+                original.display(),
+                archive.display()
+            )),
+        }
+    }
+    failures
+}
 impl Pending {
     pub fn for_actions(
         ws: &Workspace,
@@ -193,7 +211,13 @@ impl Pending {
     }
 
     pub fn keys(&self) -> Vec<String> {
-        self.changes.iter().flat_map(|c| c.after.clone()).collect()
+        self.changes
+            .iter()
+            .flat_map(|c| c.before.symmetric_difference(&c.after))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
     /// `None` explicitly means keep none. An agent-owned copy is archived,
     /// never deleted. Library source directories always remain in the library.
@@ -253,19 +277,21 @@ impl Pending {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        for path in archives {
+        for (i, path) in archives.into_iter().enumerate() {
             let backup = path
                 .parent()
                 .and_then(|p| p.parent())
                 .ok_or_else(|| anyhow::anyhow!("invalid archive path"))?
                 .join(".skills-manager-backups")
                 .join(format!("{stamp}-{}", std::process::id()))
+                .join(i.to_string())
                 .join(path.file_name().unwrap());
             if let Err(error) = std::fs::create_dir_all(backup.parent().unwrap())
                 .and_then(|_| std::fs::rename(&path, &backup))
             {
-                for (source, destination) in moved.iter().rev() {
-                    let _ = std::fs::rename(destination, source);
+                let failures = restore_archives(&moved);
+                if !failures.is_empty() {
+                    return Err(anyhow::anyhow!("{error}; {}", failures.join("; ")));
                 }
                 return Err(error.into());
             }
@@ -296,6 +322,14 @@ impl Pending {
                 }
                 Err(error) => {
                     let mut failures = Vec::new();
+                    match targets::scan_deployed(ws, &change.agent) {
+                        Ok(current) if current != change.before => applied.push(Change {
+                            after: current,
+                            ..change.clone()
+                        }),
+                        Err(e) => failures.push(format!("{}: {e:#}", change.agent.skills_dir)),
+                        _ => {}
+                    }
                     for done in applied.iter().rev() {
                         if let Err(rollback) = targets::restore_deployed(
                             ws,
@@ -307,18 +341,7 @@ impl Pending {
                             failures.push(format!("{}: {rollback:#}", done.agent.skills_dir));
                         }
                     }
-                    for (source, destination) in moved.iter().rev() {
-                        if std::fs::symlink_metadata(source).is_err() {
-                            if let Err(rollback) = std::fs::rename(destination, source) {
-                                failures.push(format!(
-                                    "archive kept at {}: {rollback}",
-                                    destination.display()
-                                ));
-                            }
-                        } else {
-                            failures.push(format!("archive kept at {}", destination.display()));
-                        }
-                    }
+                    failures.extend(restore_archives(&moved));
                     return if failures.is_empty() {
                         Err(error)
                     } else {

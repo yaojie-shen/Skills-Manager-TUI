@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::hash::{HASH_ALGO, hash_directory};
 use crate::meta::{Baseline, SkillMeta};
 use crate::ops::{deploy, require_key};
-use crate::reconcile::{AgentDirMode, EntryState, SkillStatus, Snapshot};
+use crate::reconcile::{AgentDirMode, DeployState, SkillStatus, Snapshot};
 use anyhow::{Context, Result, bail};
 
 /// Load metadata without registering a content baseline for local skills.
@@ -37,7 +37,7 @@ pub fn tag_create(ws: &Workspace, name: &str) -> Result<String> {
         color: None,
         description: None,
     })?;
-    Ok(format!("created {name} — open Actions to edit skills"))
+    Ok(format!("created {name}"))
 }
 
 pub fn tag_description(ws: &Workspace, name: &str, text: Option<&str>) -> Result<String> {
@@ -71,7 +71,12 @@ pub fn tag_add(ws: &Workspace, key: &str, tags: &[String]) -> Result<Vec<String>
 
 pub fn tag_remove(ws: &Workspace, key: &str, tags: &[String]) -> Result<Vec<String>> {
     let mut current = Config::load(&ws.root)?.skill_tags(key);
-    current.retain(|t| !tags.iter().any(|remove| remove.trim() == t));
+    let removing = tags
+        .iter()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| crate::group_filename::normalize_name(t))
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    current.retain(|t| !removing.contains(t));
     tag_set(ws, key, &current)
 }
 
@@ -85,9 +90,9 @@ pub fn tag_set(ws: &Workspace, key: &str, tags: &[String]) -> Result<Vec<String>
     );
     let names: std::collections::BTreeSet<_> = tags
         .iter()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .collect();
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| crate::group_filename::normalize_name(t))
+        .collect::<Result<_>>()?;
     Config::edit_tags(&ws.root, |groups| {
         for tag in groups.iter_mut() {
             tag.skills.retain(|s| s != key);
@@ -111,7 +116,12 @@ pub fn tag_set(ws: &Workspace, key: &str, tags: &[String]) -> Result<Vec<String>
 pub fn tag_rename(ws: &Workspace, old: &str, new: &str) -> Result<usize> {
     let new = new.trim();
     anyhow::ensure!(!new.is_empty(), "new tag name is empty");
-    let count = ws.tags.load(old)?.map_or(0, |tag| tag.skills.len());
+    let count = ws
+        .tags
+        .load(old)?
+        .with_context(|| format!("no such tag: {old}"))?
+        .skills
+        .len();
     ws.tags.rename(old, new)?;
     Ok(count)
 }
@@ -123,28 +133,28 @@ pub fn tag_merge(ws: &Workspace, source: &str, target: &str) -> Result<usize> {
 }
 
 pub fn tag_delete(ws: &Workspace, tag: &str) -> Result<usize> {
-    let mut count = 0;
-    Config::edit_tags(&ws.root, |tags| {
-        tags.retain(|t| {
-            if t.name == tag {
-                count = t.skills.len();
-                false
-            } else {
-                true
-            }
-        });
-    })?;
+    let count = ws
+        .tags
+        .load(tag)?
+        .with_context(|| format!("no such tag: {tag}"))?
+        .skills
+        .len();
+    ws.tags.remove(tag)?;
     Ok(count)
 }
 
-pub fn note_set(ws: &Workspace, key: &str, note: Option<&str>) -> Result<SkillMeta> {
-    let mut meta = load_or_init(ws, key)?;
+pub fn note_metadata(ws: &Workspace, key: &str) -> Result<SkillMeta> {
+    let meta = load_or_init(ws, key)?;
     anyhow::ensure!(
         meta.source
             .as_ref()
             .is_some_and(crate::meta::Source::is_remote),
         "Local skills do not store notes"
     );
+    Ok(meta)
+}
+pub fn note_set(ws: &Workspace, key: &str, note: Option<&str>) -> Result<SkillMeta> {
+    let mut meta = note_metadata(ws, key)?;
     meta.note = note
         .map(|s| s.trim_end().to_string())
         .filter(|s| !s.is_empty());
@@ -183,47 +193,50 @@ pub fn rename(ws: &Workspace, snap: &Snapshot, old: &str, new: &str) -> Result<V
     if !from.is_dir() {
         bail!("no such skill: {old}");
     }
-    if to.exists() || ws.meta.exists(new) {
+    if to.exists() || to.is_symlink() || ws.meta.exists(new) {
         bail!("{new} already exists");
     }
-    let deployment_name = snap
-        .get(old)
-        .and_then(|record| record.deployment_name())
-        .context("skill has no valid declared name")?
-        .to_string();
+    let record = snap.get(old).context("missing skill")?;
+    record
+        .deployment_name()
+        .context("skill has no valid declared name")?;
+    super::check_skill_parent(&ws.root, &to)?;
+    ws.meta.check_rename(old, new)?;
+    let presets = ws.presets.list()?;
     let mut log = Vec::new();
-    // Drop old links first so no agent sees a dangling link longer than necessary.
+    // Select by target identity. Another skill may have the same name.
     let agents: Vec<String> = snap
         .agents
         .iter()
         .filter(|a| {
             a.mode == AgentDirMode::Real
-                && matches!(a.entries.get(&deployment_name), Some(EntryState::Deployed))
+                && record.deploy.get(&a.key) == Some(&DeployState::Deployed)
         })
         .map(|a| a.key.clone())
         .collect();
     let unlink = deploy::plan_undeploy(ws, snap, &[old.to_string()], &agents)?;
-    deploy::apply(&unlink)?;
+    deploy::preflight(&unlink)?;
     let parent = to.parent().context("missing parent")?;
     std::fs::create_dir_all(parent)
         .with_context(|| format!("creating skill directory {}", parent.display()))?;
     std::fs::rename(&from, &to)
         .with_context(|| format!("renaming {} to {}", from.display(), to.display()))?;
-    log.push(format!("renamed directory {old} -> {new}"));
-    Config::rename_tag_skill(&ws.root, old, Some(new))?;
-    ws.meta.rename(old, new)?;
-    let mut linked = std::collections::BTreeSet::new();
-    for a in &agents {
-        let cfg = ws.config.agent(a).context("agent vanished")?;
-        let link = cfg.skills_path().join(&deployment_name);
-        if link == to || !linked.insert(link.clone()) {
-            continue;
-        }
-        std::os::unix::fs::symlink(&to, &link)?;
-        log.push(format!("relinked {a}/{new}"));
+    if let Err(e) = ws.meta.rename(old, new) {
+        std::fs::rename(&to, &from).context("restoring skill after metadata failure")?;
+        return Err(e);
     }
+    log.push(format!("renamed directory {old} -> {new}"));
+    deploy::apply(&unlink)?;
+    for action in &unlink {
+        if let deploy::Action::Unlink { agent, path, .. } = action {
+            std::os::unix::fs::symlink(&to, path)?;
+            log.push(format!("relinked {agent}/{new}"));
+        }
+    }
+    Config::rename_tag_skill(&ws.root, old, Some(new))?;
+    crate::bundle::change_key(ws, old, Some(new))?;
     // Presets refer to skills by key.
-    for mut p in ws.presets.list()? {
+    for mut p in presets {
         if p.skills.iter().any(|s| s == old) {
             for s in p.skills.iter_mut() {
                 if s == old {
@@ -331,6 +344,16 @@ pub fn remove_repository(ws: &Workspace, alias: &str) -> Result<RepositoryRemove
         );
     }
 
+    if storage.is_dir() {
+        for entry in storage.read_dir()? {
+            let path = entry?.path();
+            anyhow::ensure!(
+                summary.keys.iter().any(|k| current.skill_path(k) == path),
+                "unmanaged entry {}; move it before removing this source",
+                path.display()
+            );
+        }
+    }
     for key in &summary.keys {
         remove_preserving_deployments(&current, &snap, key, false)
             .with_context(|| format!("removing source {alias} skill {key}"))?;
@@ -468,30 +491,40 @@ fn remove_with_policy(
     }
     let mut log = Vec::new();
     if deployment == DeploymentRemoval::Undeploy {
-        let agents: Vec<String> = snap
-            .agents
-            .iter()
-            .filter(|a| {
-                a.mode == AgentDirMode::Real
-                    && rec
-                        .deployment_name()
-                        .is_some_and(|name| a.entries.contains_key(name))
-            })
-            .map(|a| a.key.clone())
-            .collect();
-        if !agents.is_empty() {
-            let unlink = deploy::plan_undeploy(ws, snap, &[key.to_string()], &agents)?;
-            for a in &unlink {
-                if a.is_change() {
-                    log.push(a.describe());
+        // Also find links deployed before the declared name changed.
+        let mut unlink = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for report in &snap.agents {
+            if report.mode != AgentDirMode::Real {
+                continue;
+            }
+            let dir = report.skills_dir.canonicalize()?;
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            for name in report.entries.keys() {
+                let path = dir.join(name);
+                if crate::util::link_target_abs(&path).is_some_and(|target| {
+                    target == rec.path
+                        || (target.file_name() == rec.path.file_name()
+                            && target
+                                .parent()
+                                .and_then(|p| p.canonicalize().ok())
+                                .as_deref()
+                                == rec.path.parent())
+                }) {
+                    let action = deploy::Action::unlink(report.key.clone(), key.into(), path)?;
+                    log.push(action.describe());
+                    unlink.push(action);
                 }
             }
-            deploy::apply(&unlink)?;
         }
+        deploy::apply(&unlink)?;
     }
     if !keep_meta {
         // A kept metadata record represents a deliberately restorable Missing
         // skill, so keep its Tags and Preset memberships as well.
+        crate::bundle::change_key(ws, key, None)?;
         Config::rename_tag_skill(&ws.root, key, None)?;
         for p in ws.presets.list()? {
             if ws.presets.remove_skill(&p.name, key)? {
@@ -501,7 +534,7 @@ fn remove_with_policy(
         ws.meta.remove(key)?;
         log.push("removed metadata".into());
     }
-    if rec.status.is_present() || rec.path.exists() {
+    if rec.status.is_present() || rec.path.exists() || rec.path.is_symlink() {
         // The writes above took time; look again before the step that cannot
         // be taken back.
         if let Some(confirmed) = confirmed {

@@ -4,9 +4,9 @@ Every command accepts these global flags:
 
 | Flag | Effect |
 | --- | --- |
-| `--root DIR` | Use this Library root. Conflicts with `--local` and `--project`. |
-| `--local` | Use `./.agents/skills` as the store. |
-| `--project DIR` | Use `DIR/.agents/skills` as the store. |
+| `--root DIR` | Use this Library root. |
+| `--local` | Deploy under the current directory. |
+| `--project DIR` | Deploy under DIR. Conflicts with `--local`. |
 | `--json` | Machine-readable output on stdout. |
 | `--same-name replace` | When deploying, replace a deployment that another skill with the same declared name already owns. |
 
@@ -31,7 +31,7 @@ skills status                  # alias: rescan
 | `repo:ALIAS` | Exact storage alias, source display name, or source URL (not a substring) |
 | `untagged` | Skills with no tag |
 
-Repeated `tag:`, `preset:`, and `agent:` filters must all match; repeated `status:`, `source:`, and `repo:` filters match any one; different kinds combine with AND. Quote a multi-word value inside the query, `skills list 'tag:"team tools"'`; the `-t` flag does not preserve that quoting, so use the query form for multi-word tags.
+Repeated `tag:`, `preset:`, and `agent:` filters must all match; repeated `status:`, `source:`, and `repo:` filters match any one; different kinds combine with AND. Quote a multi-word value inside the query, `skills list 'tag:"team tools"'` or use `skills list -t "team tools"`.
 
 JSON shapes:
 
@@ -66,7 +66,7 @@ skills repos rename ALIAS DISPLAY-NAME        # display name only; nothing moves
 
 Only `--name` and `--deploy` apply to a local-path install, which takes one skill directory; `--list` prints the skill directories below the path. The other options select from Git repositories and archives; with a local path they are ignored, and `--source-name` is an error. With several skills in a source and no selection, `install` prints the choices and installs nothing; it never prompts.
 
-`adopt PATH` copies a skill directory into the Library and then deletes the original. When PATH is directly inside a configured agent's skills directory, a symlink to the Library copy replaces it. For a skill already directly in the root, `adopt` only writes a local source record, and it refuses `--name` there (use `rename`).
+`adopt PATH` copies a skill directory into the Library and then deletes the original. When PATH is directly inside a configured agent's skills directory, a symlink under its declared name points to the Library copy. Local skills have no source record or baseline. Use a flat name or a path under `local/`. The `repos/` namespace belongs to remote sources. Adopt refuses a symlink or a directory containing `.git`. Use `agents adopt-link` for a foreign link or `install` to keep a clone intact. For a skill already directly in the root, `adopt` only validates the skill, and it refuses `--name` there (use `rename`).
 
 ## Maintain skills
 
@@ -112,7 +112,7 @@ skills check [KEY] [--all] [--repo ALIAS]
 skills update [KEY] [--all] [--repo ALIAS] [--take local|upstream] [--force] [--dry-run]
 ```
 
-Give one of `KEY`, `--all`, or `--repo ALIAS`. `--repo` cannot be combined with the other two; if both `KEY` and `--all` are given, `--all` wins.
+Give one of `KEY`, `--all`, or `--repo ALIAS`. These three selectors are mutually exclusive.
 
 `check` compares recorded revisions with upstream and changes nothing; with `--all`, per-skill failures land in the JSON `errors` array and the command still exits 0. `update` on a `modified` skill reports `needs-resolution` unless you choose a side: `--take local` keeps the local files unchanged (still `modified`), `--take upstream` (alias `--force`) replaces the whole directory with upstream and records a new baseline. There is no per-file merge. Batch updates continue past failures and exit 1 if any item failed.
 
@@ -135,14 +135,49 @@ skills preset undeploy NAME ([--agent AGENT]... | --all-agents) [--dry-run]
 
 Renaming a tag or preset to an existing name fails; `--merge` combines the skills into the existing one, keeps its colour and description, and removes the old one.
 
+## Routers
+
+`skills router` and `skills bundle` are the same command.
+
+```sh
+skills router list
+skills router create NAME -d DESCRIPTION [KEY...] [--preset PRESET]... [--branch PATH]
+skills router add NAME [KEY...] [--preset PRESET]... [--branch PATH]
+skills router mkdir NAME PATH
+skills router remove NAME KEY... [--branch PATH]
+skills router remove NAME --branch PATH --all
+skills router move NAME KEY... [--branch FROM] --to TO
+skills router move NAME --branch FROM --to TO
+skills router rename OLD NEW
+skills router describe NAME DESCRIPTION
+skills router delete NAME --yes
+skills router show NAME
+skills router refresh NAME
+skills router branches NAME [--branch PATH] [--from DIR]
+skills router find NAME TASK [--limit N] [--branch PATH] [--from DIR]
+skills router load NAME --key KEY [--from DIR]
+skills router deploy NAME [--dry-run]
+skills router undeploy NAME [--dry-run]
+```
+
+A Router starts flat and may be created empty. `--branch PATH`, also spelled `--dir PATH`, names a slash-separated subdirectory such as `docs/review`; omit it for the root. `mkdir` creates an empty subdirectory, and a subdirectory stays when its last member is moved or removed. `move` with keys takes them from exactly `--branch` and puts them in `--to`; without keys it moves that whole subdirectory, merging into a destination that exists, and `--to ""` is the root. `remove` without `--branch` drops the key from every subdirectory; `--all` removes one subdirectory and everything below it, members or not. `rename` and `delete` fail while the entry is linked in the Global pair or the current project: undeploy first. `rename` and `describe` regenerate the entry `SKILL.md` and fail if it was edited by hand. `delete` needs `--yes` and leaves the members in the Library. A preset expands to its current keys once. `find` matches the task against each member's name and description, and against its Library tags and note; when a task is phrased in words the description lacks, such as another language, add them with `skills tag add KEY WORD...`. The CLI has no undo; `Ctrl+Z` on the TUI Router tab takes back Router edits made in that session.
+
+Pre-release builds took a kind: `skills bundle create router|tree NAME ...`. That form still works, and a manifest with `kind = "tree"` behaves as a Router with subdirectories.
+
+`find` with `--branch` searches only that subdirectory and below. `--from DIR` locates the Library from a deployed entry and conflicts with `--root`. In JSON, `show` reports `members`, `unavailable` and `refreshed`. `find` returns `status` (`match`, `ambiguous` or `no-match`), `hits` with source paths and scores, and `unavailable`. `load` returns the exact `key`, `path` and `content`.
+
 ## Deploy
+
+With no Agent flags, `skills deploy KEY...` and `skills undeploy KEY...` use both `.agents/skills` and `.claude/skills`. Global uses HOME. `--local` uses the current directory and `--project DIR` uses DIR. `--dry-run` previews the destinations, actions and notices. Conflicts fail before changes. This also applies to `router deploy` and `router undeploy`.
+
+For advanced destinations use the following forms.
 
 ```sh
 skills deploy KEY... ([--agent AGENT]... | --all-agents) [--dry-run]
 skills undeploy KEY... ([--agent AGENT]... | --all-agents) [--dry-run]
 ```
 
-Repeat the flag for several agents (`--agent a --agent b`; `-a` also works here); `--agent a b` would read `b` as a skill key. If `--all-agents` is also given, it wins. The agent must be configured (`skills agents list`). Each link is named after the skill's declared `name`. A dry run prints one line per action and a total:
+Repeat the flag for several agents (`--agent a --agent b`; `-a` also works here); `--agent a b` would read `b` as a skill key. `--all-agents` conflicts with `--agent`. Explicit built-in agents work without registration. Each link is named after the skill's declared `name`. A dry run prints one line per action and a total:
 
 ```text
 link   claude/pdf-tools -> /path/to/root/pdf-tools

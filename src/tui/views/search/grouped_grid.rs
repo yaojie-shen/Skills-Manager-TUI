@@ -303,7 +303,7 @@ impl GroupedGrid {
         let entry = self.hit(x, y)?;
         let now = std::time::Instant::now();
         let double = matches!(self.last_click, Some((time, previous)) if previous == entry && now.duration_since(time).as_millis() < 400);
-        self.last_click = Some((now, entry));
+        self.last_click = (!double).then_some((now, entry));
         self.selected = Some(entry);
         Some((entry, double))
     }
@@ -326,7 +326,15 @@ impl GroupedGrid {
             .rows
             .iter()
             .enumerate()
-            .find(|(_, row)| row.top + row.height as usize > self.offset)
+            .find(|(_, row)| {
+                row.top >= self.offset && row.top < self.offset + self.area.height as usize
+            })
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.top + row.height as usize > self.offset)
+            })
             && let Some(entry) = self.rows[index].entries.first()
         {
             self.selected = Some(*entry);

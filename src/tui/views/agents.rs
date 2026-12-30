@@ -18,7 +18,7 @@ use crate::tui::components::{
 };
 use crate::tui::modal::Modal;
 use crate::tui::settings::LayoutScope;
-use crate::tui::widgets::{blit_clipped, fit, render_vertical_scrollbar, spinner_frame, width};
+use crate::tui::widgets::{blit_clipped, fit, render_scroll_offset, spinner_frame, width};
 use anyhow::Context;
 use crossterm::event::KeyModifiers;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -118,6 +118,7 @@ pub struct AgentsView {
     // Valid only for this library snapshot; refresh after writes or explicit rescan.
     scope_cache: std::collections::HashMap<ScopeKey, ScopeData>,
     scope_error: Option<String>,
+    configured_keys: std::collections::BTreeMap<String, String>,
     focus: FocusState,
     group_rects: [Rect; 3],
     presets: Vec<(Preset, PresetStatus)>,
@@ -425,30 +426,31 @@ impl AgentsView {
         actions
             .into_iter()
             .map(|action| match action {
-                Action::SelectAgentSkills { keys, .. } => Action::OpenModal(Box::new(
+                Action::SelectAgentSkills { keys, checked, .. } => Action::OpenModal(Box::new(
                     Modal::PresetSkills(Box::new(super::search::SearchView::target_skills(
                         agent.clone(),
                         project.clone(),
                         false,
                         Some(keys),
+                        checked,
                         ctx,
                     ))),
                 )),
 
                 Action::ApplyLinks { title: _, actions } => {
-                    let agent = agent.clone();
+                    let agents = data.0.config.agents.clone();
                     let project = project.clone();
                     Action::deployment(Action::WriteMeta(Box::new(move |ws| {
-                        skills::ops::targets::apply_actions(
+                        skills::ops::targets::apply_actions_for_agents(
                             ws,
-                            &agent,
+                            &agents,
                             project.as_deref(),
                             &actions,
                         )
                     })))
                 }
                 Action::ConfirmLinks { title, actions } => {
-                    let agent = agent.clone();
+                    let agents = data.0.config.agents.clone();
                     let project = project.clone();
                     let removes = actions.iter().any(|action| {
                         matches!(
@@ -470,9 +472,9 @@ impl AgentsView {
                         title,
                         actions.iter().map(|a| a.describe()).collect(),
                         Box::new(move |ws| {
-                            skills::ops::targets::apply_actions(
+                            skills::ops::targets::apply_actions_for_agents(
                                 ws,
-                                &agent,
+                                &agents,
                                 project.as_deref(),
                                 &actions,
                             )
@@ -729,6 +731,8 @@ impl AgentsView {
     }
 
     fn refresh_current(&mut self, ctx: &Ctx) {
+        self.preset_rects.clear();
+        self.tag_rects.clear();
         // A scope pinned to an agent that is gone from the config, or never set,
         // falls back to the first one there is.
         if ctx.ws.config.agent(&self.scope).is_none() {
@@ -782,7 +786,7 @@ impl AgentsView {
         };
         rows.iter()
             .filter_map(|row| {
-                if row.linked || row.state.is_none() {
+                if (row.linked || row.state.is_none()) && row.record.is_some() {
                     return row.record.cloned();
                 }
                 let doc = report.documents.get(&row.name)?;
@@ -893,7 +897,14 @@ impl AgentsView {
                         .collect()
                 });
                 return vec![Action::OpenModal(Box::new(Modal::PresetSkills(Box::new(
-                    super::search::SearchView::target_skills(agent, self.project(), on, keys, ctx),
+                    super::search::SearchView::target_skills(
+                        agent,
+                        self.project(),
+                        on,
+                        keys,
+                        None,
+                        ctx,
+                    ),
                 ))))];
             }
             if k.code == KeyCode::Char('x')
@@ -1778,7 +1789,7 @@ impl AgentsView {
         if self.entries.total_height() > vis && !inner.is_empty() {
             let track = Rect::new(inner.right().saturating_sub(1), inner.y, 1, inner.height);
             self.entries_track = track;
-            render_vertical_scrollbar(
+            render_scroll_offset(
                 f,
                 track,
                 self.entries.total_height(),
@@ -1824,7 +1835,7 @@ impl AgentsView {
         }
         if self.quick.popup.is_some() {
             return &[
-                ("↑↓←→", "group"),
+                ("↑↓", "group"),
                 ("Enter", "install/uninstall / expand"),
                 ("Esc/q", "back"),
             ];
@@ -1838,6 +1849,7 @@ impl AgentsView {
         if self.focus() == Focus::Filters {
             return &[
                 ("←→", "filter badge"),
+                ("[ ]", "agent"),
                 ("F2", "view"),
                 ("Enter/Space", "toggle filter"),
                 ("↑", "search"),
@@ -1848,6 +1860,7 @@ impl AgentsView {
         if self.focus() == Focus::Groups {
             return &[
                 ("↑↓←→", "group"),
+                ("[ ]", "agent"),
                 ("F2", "view"),
                 ("Enter", "install/uninstall / expand"),
                 ("Esc/q", "back"),
@@ -1872,7 +1885,7 @@ impl AgentsView {
             return &[
                 ("/", "filter skills"),
                 ("i", "install"),
-                ("↑", "scope"),
+                ("↑", "filters/search"),
                 ("v", "layout"),
                 ("F2", "view"),
                 ("Ctrl+←/→", "fold / unfold all"),
@@ -2024,11 +2037,11 @@ impl AgentsView {
             self.refresh_current(ctx);
             return;
         }
-        let old_name = self
-            .scoped
-            .as_ref()
-            .and_then(|d| d.0.config.agent(&self.scope))
-            .map(|a| a.display_name().to_string());
+        let old_key = self
+            .configured_keys
+            .get(&self.scope)
+            .unwrap_or(&self.scope)
+            .clone();
         let previous = self.destinations.get(self.destination).cloned();
         let result = (|| -> anyhow::Result<_> {
             let start = self
@@ -2040,7 +2053,7 @@ impl AgentsView {
                 .collect();
             let selected = configured
                 .iter()
-                .find(|a| Some(a.display_name()) == old_name.as_deref() || a.key == self.scope)
+                .find(|a| a.key == old_key)
                 .or_else(|| configured.first());
             let Some(selected) = selected else {
                 let mut ws = ctx.ws.clone();
@@ -2086,6 +2099,7 @@ impl AgentsView {
             let mut ws = ctx.ws.clone();
             ws.config.agents.clear();
             self.agent_directories.clear();
+            self.configured_keys.clear();
             for base in &configured {
                 let candidates = skills::ops::targets::locations(ctx.ws, base, start)?;
                 let chosen = candidates
@@ -2098,7 +2112,13 @@ impl AgentsView {
                     })
                     .or_else(|| candidates.first());
                 if let Some(chosen) = chosen {
-                    let target = skills::ops::targets::scope_agent(ctx.ws, base, chosen)?;
+                    let target = match skills::ops::targets::scope_agent(ctx.ws, base, chosen) {
+                        Ok(a) => a,
+                        Err(_) if base.key != selected.key => continue,
+                        Err(e) => return Err(e),
+                    };
+                    self.configured_keys
+                        .insert(target.key.clone(), base.key.clone());
                     if base.key == selected.key {
                         self.scope = target.key.clone();
                     }
@@ -2133,16 +2153,6 @@ impl AgentsView {
         })();
         match result {
             Ok(data) => {
-                if let Some(name) = old_name
-                    && let Some(agent) = data
-                        .0
-                        .config
-                        .agents
-                        .iter()
-                        .find(|a| a.display_name() == name)
-                {
-                    self.scope = agent.key.clone();
-                }
                 self.scope_error = None;
                 self.scoped = Some(data.clone());
                 self.refresh_current(&Ctx {
@@ -2152,6 +2162,9 @@ impl AgentsView {
                 });
             }
             Err(e) => {
+                self.preview.close();
+                self.matrix.close();
+                self.quick.reset_for_scope();
                 self.scope_error = Some(format!("{e:#}"));
                 self.scoped = None;
             }
@@ -2183,6 +2196,9 @@ impl View for AgentsView {
         Some(&mut self.preview)
     }
     fn actions_menu(&self, ctx: &Ctx) -> Option<Request> {
+        if self.scope_error.is_some() {
+            return None;
+        }
         if self.view_menu.is_open()
             || self.preview.is_open()
             || self.matrix.hints().is_some()
@@ -2201,6 +2217,9 @@ impl View for AgentsView {
         self.entry_menu(scoped.as_ref().unwrap_or(ctx))
     }
     fn context_menu(&mut self, x: u16, y: u16, ctx: &Ctx) -> Option<Request> {
+        if self.scope_error.is_some() {
+            return None;
+        }
         if self.view_menu.is_open()
             || self.preview.is_open()
             || self.matrix.hints().is_some()
@@ -2239,6 +2258,9 @@ impl View for AgentsView {
         self.entry_menu(ctx)
     }
     fn context_execute(&mut self, target: &Target, command: Command, ctx: &Ctx) -> Vec<Action> {
+        if let Some(e) = &self.scope_error {
+            return vec![Action::Error(e.clone())];
+        }
         let data = self.scoped.clone();
         let scoped = data.as_ref().map(|d| Ctx {
             ws: &d.0,
@@ -2519,7 +2541,9 @@ fn entry_note(state: &EntryState) -> String {
         EntryState::Shadow {
             same_content: false,
         } => "the agent's own copy, differs".into(),
-        EntryState::Foreign { target } => format!("links outside the root → {}", target.display()),
+        EntryState::Foreign { target } => {
+            format!("unmanaged or invalid target → {}", target.display())
+        }
         EntryState::AgentOnly => "only here, not in the root".into(),
     }
 }
@@ -4129,7 +4153,7 @@ mod deployment_scope_tests {
             .unwrap();
         write(&ws).unwrap();
         assert!(project.join(".claude/skills/sample-skill").is_symlink());
-        assert!(!base.join("global/claude/sample").exists());
+        assert!(!base.join("global/claude/sample-skill").is_symlink());
         assert!(root.join("sample/SKILL.md").exists());
         view.move_destination(1, &ctx);
         view.set_focus(Focus::Entries);
@@ -4157,10 +4181,10 @@ mod deployment_scope_tests {
         view.move_destination(-1, &ctx);
         write(&ws).unwrap();
         assert!(
-            !project.join(".claude/skills/sample").exists(),
+            !project.join(".claude/skills/sample-skill").is_symlink(),
             "full preset toggles off in original scope"
         );
-        assert!(!base.join("global/claude/sample").exists());
+        assert!(!base.join("global/claude/sample-skill").is_symlink());
         view.move_destination(1, &ctx);
         view.set_focus(Focus::Entries);
         view.refresh(&ctx);
@@ -4213,7 +4237,7 @@ mod deployment_scope_tests {
         };
         write(&ws).unwrap();
         assert!(
-            !project.join(".claude/skills/sample").exists(),
+            !project.join(".claude/skills/sample-skill").is_symlink(),
             "removing a skill affects only the selected scope"
         );
         assert!(root.join("sample/SKILL.md").exists());

@@ -157,30 +157,40 @@ fn config_without_tags(text: &str, schema: u32) -> Result<DocumentMut> {
         .unwrap_or("")
         .to_owned();
     let mut doc = parsed.into_mut();
+    let next = doc
+        .iter()
+        .skip_while(|(k, _)| *k != "tags")
+        .skip(1)
+        .find(|(k, _)| *k != "deploy")
+        .map(|(k, _)| k.to_owned());
     doc.remove("tags");
     if schema == 1 {
         doc.remove("deploy");
     }
     v1::set_schema(&mut doc, SCHEMAS.config);
     if !prefix.is_empty() {
-        let next = doc.iter().next().map(|(k, _)| k.to_owned());
+        let prepend = |decor: &mut toml_edit::Decor| {
+            let before = decor.prefix().and_then(|p| p.as_str()).unwrap_or("");
+            decor.set_prefix(format!("{prefix}{before}"));
+        };
         if let Some(key) = next {
             match doc.get_mut(&key) {
                 Some(Item::Value(_)) => {
                     if let Some(mut k) = doc.as_table_mut().key_mut(&key) {
-                        k.leaf_decor_mut().set_prefix(prefix)
+                        prepend(k.leaf_decor_mut());
                     }
                 }
-                Some(Item::Table(t)) => t.decor_mut().set_prefix(prefix),
+                Some(Item::Table(t)) => prepend(t.decor_mut()),
                 Some(Item::ArrayOfTables(ts)) => {
                     if let Some(t) = ts.get_mut(0) {
-                        t.decor_mut().set_prefix(prefix)
+                        prepend(t.decor_mut());
                     }
                 }
                 _ => {}
             }
         } else {
-            doc.as_table_mut().decor_mut().set_prefix(prefix)
+            let trailing = doc.trailing().as_str().unwrap_or("");
+            doc.set_trailing(format!("{prefix}{trailing}"));
         }
     }
     Ok(doc)
@@ -242,7 +252,8 @@ pub fn upgrade(view: &mut HomeView) -> Result<StepNotes> {
     let mut planned = Vec::new();
     for rel in &preset_paths {
         let original = view.files().get(rel).unwrap();
-        let text = std::str::from_utf8(original)?;
+        let text = std::str::from_utf8(original)
+            .with_context(|| format!("invalid preset: {}", rel.as_path().display()))?;
         let mut doc = text
             .parse::<DocumentMut>()
             .with_context(|| format!("invalid preset: {}", rel.as_path().display()))?;
@@ -251,8 +262,10 @@ pub fn upgrade(view: &mut HomeView) -> Result<StepNotes> {
         let had = doc.remove("agents").is_some() || legacy.is_some();
         let mut domain = doc.clone();
         domain.remove("schema");
-        let preset: PresetV1 = toml::from_str(&domain.to_string())?;
-        let name = v1::normalize_name(&preset.name)?;
+        let preset: PresetV1 = toml::from_str(&domain.to_string())
+            .with_context(|| format!("invalid preset: {}", rel.as_path().display()))?;
+        let name = v1::normalize_name(&preset.name)
+            .with_context(|| format!("invalid preset: {}", rel.as_path().display()))?;
         if let Some(legacy) = legacy {
             let names = legacy
                 .as_array()
@@ -266,8 +279,8 @@ pub fn upgrade(view: &mut HomeView) -> Result<StepNotes> {
                 .map(|value| {
                     value
                         .as_str()
-                        .map(str::to_owned)
                         .context("legacy preset tag must be a string")
+                        .and_then(v1::normalize_name)
                 })
                 .collect::<Result<Vec<_>>>()?;
             let expanded = expand_legacy_tags(&config.tags, &names).with_context(|| {

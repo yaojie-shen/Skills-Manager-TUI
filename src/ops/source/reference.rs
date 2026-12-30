@@ -148,10 +148,17 @@ pub fn parse_ref(input: &str, branch: Option<&str>, subpath: Option<&str>) -> Re
             subpath,
         });
     }
+    if input.starts_with(['/', '~'])
+        || input.starts_with("./")
+        || input.starts_with("../")
+        || matches!(input, "." | "..")
+    {
+        bail!("path not found: {input}");
+    }
     if input.starts_with("git@")
         || input.starts_with("ssh://")
         || input.starts_with("file://")
-        || input.ends_with(".git")
+        || (input.ends_with(".git") && input.contains(':'))
     {
         let (url, inline_branch) = if input.starts_with("git@") {
             (input, None)
@@ -200,6 +207,16 @@ fn git_branch(input: &str) -> (&str, Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_paths_do_not_become_remote_sources() {
+        for p in ["/missing/skill", "~/missing", "./missing", "../missing"] {
+            assert!(parse_ref(p, None, None).is_err());
+        }
+        assert_eq!(
+            parse_ref("owner/repo.git", None, None).unwrap().url(),
+            Some("https://github.com/owner/repo.git")
+        );
+    }
     #[test]
     fn archive_urls_keep_queries_and_github_paths() {
         for url in [

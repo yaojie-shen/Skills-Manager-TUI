@@ -42,6 +42,7 @@ pub struct TagsView {
     right: Rect,
     list_track: ScrollTrack,
     list_drag: bool,
+    pending: Option<String>,
     /// The merge target or colour being chosen, over the page.
     prompt: Option<Prompt>,
 }
@@ -121,8 +122,9 @@ impl TagsView {
     pub fn select(&mut self, name: &str, snap: &Snapshot) {
         self.filter = super::filter::Filter::default();
         self.rows = self.all_rows.clone();
-        self.list
-            .select(self.rows.iter().position(|(tag, _)| tag == name));
+        let position = self.rows.iter().position(|(tag, _)| tag == name);
+        self.pending = position.is_none().then(|| name.to_owned());
+        self.list.select(position);
         self.skill_search = None;
         self.focus = SplitFocus::Groups;
         self.sync_members(snap);
@@ -138,16 +140,22 @@ impl TagsView {
     }
 
     fn remove_members(&self, keys: Vec<String>) -> Vec<Action> {
+        if keys.is_empty() {
+            return vec![Action::Error("No selected skills".into())];
+        }
         let Some(tag) = self.actionable_tag() else {
             return vec![];
         };
         vec![Action::WriteMeta(Box::new(move |ws| {
             history::tag_edit(ws, |ws| {
-                Config::edit_tags(&ws.root, |tags| {
+                let mut found = false;
+                skills::config::Config::edit_tags(&ws.root, |tags| {
                     if let Some(group) = tags.iter_mut().find(|t| t.name == tag) {
+                        found = true;
                         group.skills.retain(|key| !keys.contains(key));
                     }
                 })?;
+                anyhow::ensure!(found, "no such tag: {tag}");
                 Ok(format!("removed {} skill(s) from {tag}", keys.len()))
             })
         }))]
@@ -224,7 +232,7 @@ impl TagsView {
             return vec![];
         };
         let others: Vec<String> = self
-            .rows
+            .all_rows
             .iter()
             .map(|(t, _)| t.clone())
             .filter(|t| t != &tag && t != UNTAGGED)
@@ -403,6 +411,9 @@ impl View for TagsView {
             for item in &mut request.items {
                 if item.command == Command::Remove {
                     item.label = "Remove from tag".into();
+                    if self.actionable_tag().is_none() {
+                        item.disabled = Some("These skills have no tag".into());
+                    }
                 }
             }
             if let Target::Batch { all, .. } = &request.target {
@@ -410,8 +421,12 @@ impl View for TagsView {
                     Command::Remove,
                     format!("Remove from tag · {} skills", all.len()),
                     KeyCode::Char('x'),
-                    !all.is_empty(),
-                    "No selected skills",
+                    !all.is_empty() && self.actionable_tag().is_some(),
+                    if all.is_empty() {
+                        "No selected skills"
+                    } else {
+                        "These skills have no tag"
+                    },
                     1,
                 ));
             }
@@ -428,8 +443,8 @@ impl View for TagsView {
                     Command::EditMembers,
                     "Edit skills",
                     KeyCode::Char('e'),
-                    true,
-                    "",
+                    editable,
+                    "The untagged group cannot be edited",
                     0,
                 ),
                 Item::new(
@@ -480,16 +495,10 @@ impl View for TagsView {
             return None;
         }
         let view = self.skill_search.as_mut()?;
-        let mut request = view.context_menu(x, y, ctx)?;
-        request.items.retain(|item| item.command != Command::Accept);
-        for item in &mut request.items {
-            if item.command == Command::Remove {
-                item.label = "Remove from tag".into();
-            }
-        }
+        view.context_menu(x, y, ctx)?;
         self.focus = SplitFocus::Members;
         self.filter.editing = false;
-        Some(request)
+        self.actions_menu(ctx)
     }
     fn context_execute(&mut self, target: &Target, command: Command, ctx: &Ctx) -> Vec<Action> {
         if let Target::Tag(tag) = target {
@@ -562,7 +571,10 @@ impl View for TagsView {
     }
     fn refresh(&mut self, ctx: &Ctx) {
         self.filter.refresh(ctx);
-        let selected = self.selected_tag().map(str::to_owned);
+        let selected = self
+            .pending
+            .take()
+            .or_else(|| self.selected_tag().map(str::to_owned));
         let panel = self.skill_search.take();
         let mut counts = ctx.snap.all_tags();
         for tag in &ctx.ws.config.tags {
@@ -747,6 +759,20 @@ impl View for TagsView {
         let at = (m.column, m.row).into();
         let pressing = m.kind == MouseEventKind::Down(MouseButton::Left);
         let dragging = m.kind == MouseEventKind::Drag(MouseButton::Left);
+        if (pressing && self.list_track.hit(m.column, m.row)) || (dragging && self.list_drag) {
+            self.list_drag = true;
+            self.focus = SplitFocus::Groups;
+            self.filter.editing = false;
+            if let Some(row) = self.list_track.index_at(m.row, self.list.grid_rows()) {
+                self.list.select_row(row);
+                self.sync_members(ctx.snap);
+            }
+            return vec![];
+        }
+        if !dragging {
+            self.list_drag = false;
+        }
+
         if pressing && self.filter.click_input(m.column, m.row) {
             self.focus = SplitFocus::Filter;
             self.filter.editing = true;
@@ -767,19 +793,6 @@ impl View for TagsView {
                 self.sync_members(ctx.snap);
             }
             return vec![];
-        }
-        if (pressing && self.list_track.hit(m.column, m.row)) || (dragging && self.list_drag) {
-            self.list_drag = true;
-            self.focus = SplitFocus::Groups;
-            self.filter.editing = false;
-            if let Some(row) = self.list_track.index_at(m.row, self.list.grid_rows()) {
-                self.list.select_row(row);
-                self.sync_members(ctx.snap);
-            }
-            return vec![];
-        }
-        if !dragging {
-            self.list_drag = false;
         }
         if pressing && self.left.contains(at) {
             self.focus = SplitFocus::Groups;

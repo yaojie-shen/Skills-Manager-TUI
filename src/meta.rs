@@ -156,7 +156,7 @@ impl Source {
 
 pub fn short_rev(r: &str) -> &str {
     let r = r.strip_prefix("sha256:").unwrap_or(r);
-    if r.len() > 12 { &r[..12] } else { r }
+    r.get(..12).unwrap_or(r)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -169,6 +169,11 @@ pub struct Baseline {
 /// Validate one repository metadata document using the current repository codec.
 pub(crate) fn validate_repository_document(path: &Path, doc: &DocumentMut) -> Result<()> {
     use anyhow::ensure;
+    ensure!(
+        doc.get("skills").is_none_or(Item::is_table),
+        "skills must be a table in {}",
+        path.display()
+    );
     let filename_alias = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -361,7 +366,7 @@ impl MetaStore {
         Ok(paths)
     }
 
-    fn decode_skill(document: &toml::Value, key: &str) -> Result<Option<SkillMeta>> {
+    pub(crate) fn decode_skill(document: &toml::Value, key: &str) -> Result<Option<SkillMeta>> {
         let Some(mut value) = document
             .get("skills")
             .and_then(|skills| skills.get(Self::entry(key)))
@@ -627,6 +632,20 @@ impl MetaStore {
         }
         Ok(())
     }
+    pub(crate) fn check_rename(&self, old: &str, new: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.load(new)?.is_none(),
+            "destination metadata already exists"
+        );
+        if let Some(meta) = self.load(old)? {
+            let path = self.path(new);
+            let mut doc = Self::read(&path)?;
+            Self::put(&mut doc, new, &meta)?;
+            validate_repository_document(&path, &doc)?;
+        }
+        Ok(())
+    }
+
     pub fn rename(&self, old: &str, new: &str) -> Result<()> {
         crate::ops::require_key(new)?;
         if old == new {
@@ -652,6 +671,7 @@ impl MetaStore {
             source["skills"][Self::entry(new)] = entry;
             return write_atomic(&from, source.to_string().as_bytes());
         }
+        let existed = to.try_exists()?;
         let original = Self::read(&to)?;
         let mut target = original.clone();
         if target.get("skills").is_none() {
@@ -661,7 +681,11 @@ impl MetaStore {
         Self::put(&mut target, new, &meta)?;
         write_atomic(&to, target.to_string().as_bytes())?;
         if let Err(error) = write_atomic(&from, source.to_string().as_bytes()) {
-            write_atomic(&to, original.to_string().as_bytes())?;
+            if existed {
+                write_atomic(&to, original.to_string().as_bytes())?;
+            } else {
+                std::fs::remove_file(&to)?;
+            }
             return Err(error);
         }
         Ok(())
@@ -874,6 +898,7 @@ mod tests {
 
     #[test]
     fn short_revision_uses_hash_digits_for_git_and_archives() {
+        assert_eq!(short_rev("0123456789中文"), "0123456789中文");
         assert_eq!(short_rev("0123456789abcdef"), "0123456789ab");
         assert_eq!(short_rev("sha256:0123456789abcdef"), "0123456789ab");
     }

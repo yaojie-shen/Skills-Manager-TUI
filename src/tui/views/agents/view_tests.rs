@@ -591,7 +591,11 @@ fn tag_fallback_and_menu_mouse_wheel_follow_requested_preferences() {
     ));
     key(&mut view, KeyCode::Right, &ctx);
     let text = render(&mut view, &ctx, 120, 36);
-    assert!(!text.lines().any(|line| line.contains("○ Tag")));
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("○ Tag") || line.contains("● Tag"))
+    );
     for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
         if !view.view_menu.is_open() {
             key(&mut view, KeyCode::F(2), &ctx);

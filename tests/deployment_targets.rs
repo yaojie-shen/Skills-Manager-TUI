@@ -1110,6 +1110,12 @@ fn detection_requires_valid_app_bundle_or_registered_extension_payload() {
         skills::agents::detect_in(&home, &project, &[]),
         std::collections::BTreeSet::from(["claude".into(), "trae".into()])
     );
+    std::fs::write(
+        extension.join("package.json"),
+        r#"{"publisher":"anthropic","name":"claude-code","main":"extension"}"#,
+    )
+    .unwrap();
+    assert!(skills::agents::detect_in(&home, &project, &[]).contains("claude"));
     std::fs::remove_file(extension.join("extension.js")).unwrap();
     assert!(!skills::agents::detect_in(&home, &project, &[]).contains("claude"));
 }

@@ -143,3 +143,22 @@ fn cli_foreign_repairs_preview_require_confirmation_and_emit_json() {
     );
     assert!(external.join("SKILL.md").is_file());
 }
+
+#[test]
+fn adoption_uses_declared_name_and_never_duplicates_a_library_target() {
+    let (_temp, ws, agent, external) = fixture();
+    fs::rename(agent.join("printer"), agent.join("old")).unwrap();
+    agent_links::plan(&ws, "sample", "old", Repair::Adopt)
+        .unwrap()
+        .apply(&ws)
+        .unwrap();
+    assert!(!agent.join("old").is_symlink());
+    assert_eq!(
+        agent.join("printer").canonicalize().unwrap(),
+        ws.skill_path("old")
+    );
+    assert!(external.join("SKILL.md").exists());
+    std::os::unix::fs::symlink(ws.skill_path("old"), agent.join("stale")).unwrap();
+    assert!(agent_links::plan(&ws, "sample", "stale", Repair::Adopt).is_err());
+    assert!(!ws.skill_path("stale").exists());
+}

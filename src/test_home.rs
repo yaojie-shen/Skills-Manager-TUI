@@ -16,6 +16,8 @@ static PIN_HOME: extern "C" fn() = {
     extern "C" fn pin_home() {
         // SAFETY: static initializers run before `main`; no other thread exists.
         unsafe {
+            libc::setenv(c"GIT_CONFIG_NOSYSTEM".as_ptr(), c"1".as_ptr(), 1);
+            libc::setenv(c"GIT_CONFIG_GLOBAL".as_ptr(), c"/dev/null".as_ptr(), 1);
             libc::setenv(
                 c"HOME".as_ptr(),
                 c"/nonexistent/skills-test-home".as_ptr(),

@@ -120,6 +120,10 @@ pub struct Prepared {
     pub upstream_dir: PathBuf,
     #[serde(skip)]
     pub workdir: PathBuf,
+    // The guard owns the original directory, independently of the display
+    // path. Cloned previews share one cleanup, even on cancellation.
+    #[serde(skip)]
+    temporary: std::sync::Arc<std::sync::Mutex<Option<DownloadDir>>>,
     #[serde(skip)]
     pub baseline_dir: Option<PathBuf>,
     #[serde(skip)]
@@ -139,7 +143,7 @@ impl Prepared {
         self.needs_resolution
     }
     pub fn cleanup(&self) {
-        let _ = std::fs::remove_dir_all(&self.workdir);
+        self.temporary.lock().unwrap().take();
     }
 }
 
@@ -291,7 +295,8 @@ impl UpdateSession {
                 new_skills: Vec::new(),
                 files: BTreeMap::new(),
                 upstream_dir: work.join("upstream"),
-                workdir: download.keep(),
+                workdir: work,
+                temporary: std::sync::Mutex::new(Some(download)).into(),
                 baseline_dir: None,
                 expected_name,
                 expected_meta: Box::new(meta),
@@ -387,6 +392,7 @@ impl UpdateSession {
             files: BTreeMap::new(),
             upstream_dir,
             workdir: work.clone(),
+            temporary: std::sync::Mutex::new(Some(download)).into(),
             baseline_dir: None,
             expected_name,
             expected_meta: Box::new(meta),
@@ -419,7 +425,6 @@ impl UpdateSession {
                 prepared.baseline_dir.as_deref(),
             )?;
         }
-        prepared.workdir = download.keep();
         Ok(prepared)
     }
 }

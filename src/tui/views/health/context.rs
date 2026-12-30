@@ -69,10 +69,10 @@ impl HealthView {
                 ),
                 Item::new(
                     Command::Remove,
-                    "Clean up invalid / missing skill",
+                    "Discard invalid skill",
                     KeyCode::Char('x'),
                     caps.clean,
-                    "Skill does not require cleanup",
+                    "Only invalid skills can be discarded here",
                     2,
                 ),
             ]);

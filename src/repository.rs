@@ -713,6 +713,20 @@ impl FetchedRepository {
                 bail!("no SKILL.md found at the requested repository path")
             }
             let repositories = Repository::list(&ws.root)?;
+            let branch = if matches!(
+                reference,
+                crate::ops::install::InstallRef::Git { branch: None, .. }
+                    | crate::ops::install::InstallRef::Url { branch: None, .. }
+            ) && repositories.iter().any(|r| {
+                r.url == *url
+                    && r.kind == acquired.kind
+                    && r.branch.is_empty()
+                    && alias.is_none_or(|a| a == r.alias)
+            }) {
+                String::new()
+            } else {
+                branch
+            };
             let existing = repositories
                 .iter()
                 .find(|r| {
@@ -766,18 +780,17 @@ impl FetchedRepository {
     ) -> Result<BTreeMap<String, String>> {
         self.repository.validate(ws)?;
         let prefix = format!("repos/{}/", self.repository.alias);
-        let restorable_names: BTreeSet<String> = ws
+        let restorable_names: BTreeMap<String, String> = ws
             .scan()?
             .skills
             .into_iter()
             .filter(|record| record.status == SkillStatus::Missing)
             .filter_map(|record| {
                 let source = record.source.as_ref()?;
-                paths
+                let path = paths
                     .iter()
-                    .any(|path| self.repository.matches_source(source, path))
-                    .then(|| record.key.strip_prefix(&prefix).map(str::to_string))
-                    .flatten()
+                    .find(|path| self.repository.matches_source(source, path))?;
+                Some((path.clone(), record.key.strip_prefix(&prefix)?.to_string()))
             })
             .collect();
         let mut occupied: BTreeSet<String> = ws
@@ -785,7 +798,7 @@ impl FetchedRepository {
             .list_keys()?
             .into_iter()
             .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
-            .filter(|name| !restorable_names.contains(name))
+            .filter(|name| !restorable_names.values().any(|v| v == name))
             .collect();
         let dir = ws.root.join("repos").join(&self.repository.alias);
         if dir.is_dir() {
@@ -793,9 +806,11 @@ impl FetchedRepository {
                 occupied.insert(entry?.file_name().to_string_lossy().into_owned());
             }
         }
+        let mut names = restorable_names;
+        names.extend(overrides.clone());
         resolve_local_names(
             paths,
-            overrides,
+            &names,
             &occupied,
             &paths
                 .iter()
@@ -868,10 +883,11 @@ impl FetchedRepository {
         let paths = paths.as_slice();
         for path in paths {
             validate_subpath(path)?;
+            let shown = if path.is_empty() { "." } else { path };
             crate::skill::SkillDoc::load(&self.workdir.join(path))
-                .with_context(|| format!("invalid skill at {path}/SKILL.md"))?;
+                .with_context(|| format!("invalid skill at {shown}/SKILL.md"))?;
             crate::ops::source::validate_skill(&self.workdir.join(path))
-                .with_context(|| format!("refusing to install {path}"))?;
+                .with_context(|| format!("refusing to install {shown}"))?;
         }
         let new_paths: Vec<_> = paths
             .iter()
@@ -980,6 +996,7 @@ impl FetchedRepository {
                 });
                 metas.push(meta);
             }
+            let registered = Repository::path(&ws.root, &self.repository.alias).try_exists()?;
             if paths.iter().any(|path| !restorations.contains_key(path)) {
                 self.repository.save(ws)?;
             }
@@ -1019,6 +1036,10 @@ impl FetchedRepository {
                     } else {
                         let _ = ws.meta.remove(key);
                     }
+                }
+                if !registered {
+                    Repository::remove(ws, &self.repository.alias)
+                        .context("rolling back source registration")?;
                 }
             }
             publish

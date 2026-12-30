@@ -543,7 +543,15 @@ fn app_popups_dim_page_overlays_and_restore_them_when_dismissed() {
     for modal in [
         Modal::new_preset(),
         Modal::message("Message", vec!["Body".into()]),
-        Modal::confirm("Confirm".into(), vec![]),
+        Modal::confirm(
+            "Confirm".into(),
+            vec![skills::ops::deploy::Action::Link {
+                agent: "test".into(),
+                skill: "sample".into(),
+                path: "agent/sample".into(),
+                target: "library/sample".into(),
+            }],
+        ),
     ] {
         app.modal = Some(modal);
         terminal.draw(|frame| app.draw(frame)).unwrap();

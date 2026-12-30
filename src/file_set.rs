@@ -50,8 +50,13 @@ const READ_POLL: Duration = Duration::from_millis(10);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FailureKind {
     RolledBack,
-    Committed { leftovers: Vec<PathBuf> },
-    ManualRecovery { paths: Vec<PathBuf> },
+    Committed {
+        leftovers: Vec<PathBuf>,
+        durable: bool,
+    },
+    ManualRecovery {
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug)]
@@ -408,12 +413,10 @@ fn restore_no_clobber(source: &Path, destination: &Path, index: usize) -> std::i
 }
 
 fn unique_claim_dir(work: &Path, index: usize) -> std::io::Result<PathBuf> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut suffix = 0u64;
     loop {
-        let path = work.join(format!(
-            "claim-{index}-{}",
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let path = work.join(format!("claim-{index}-{suffix}"));
+        suffix += 1;
         match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -582,14 +585,18 @@ pub(crate) fn publish(
         for publication in published.iter().rev() {
             let index = publication.index;
             let path = publication.path;
-            let claim = unique_claim_dir(&work, index).map(|directory| directory.join("entry"));
-            let claimed = match &claim {
-                Ok(claim) => checkpoint(Step::RemovePublished, index, path)
-                    .and_then(|()| claim_no_clobber(path, claim)),
-                Err(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
+            let claim = match unique_claim_dir(&work, index) {
+                Ok(dir) => dir.join("entry"),
+                Err(error) => {
+                    recovery.push(format!(
+                        "create claim for published {}: {error}",
+                        path.display()
+                    ));
+                    continue;
+                }
             };
-            let claim =
-                claim.unwrap_or_else(|_| work.join(format!("claim-{index}-unavailable/entry")));
+            let claimed = checkpoint(Step::RemovePublished, index, path)
+                .and_then(|()| claim_no_clobber(path, &claim));
             match claimed {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => recovery.push(format!(
@@ -736,6 +743,7 @@ pub(crate) fn publish(
         return Err(PublishError {
             kind: FailureKind::Committed {
                 leftovers: vec![work.clone()],
+                durable: false,
             },
             message: format!(
                 "file-set outputs were published, but could not be confirmed on disk ({error}); {kept}"
@@ -768,6 +776,7 @@ pub(crate) fn publish(
         Err(PublishError {
             kind: FailureKind::Committed {
                 leftovers: vec![work.clone()],
+                durable: true,
             },
             message: format!(
                 "file-set outputs were published, but old transaction files could not be removed: {}",
@@ -811,16 +820,12 @@ pub(crate) fn publish_changes<'a>(
         // Outputs that could not be confirmed on disk keep their originals.
         Err(
             error @ PublishError {
-                kind: FailureKind::Committed { .. },
+                kind: FailureKind::Committed { durable: false, .. },
                 ..
             },
-        ) if matches!(&error.kind, FailureKind::Committed { leftovers }
-            if leftovers.iter().any(|work| !work.join(COMMITTED).exists())) =>
-        {
-            Err(error)
-        }
+        ) => Err(error),
         Err(PublishError {
-            kind: FailureKind::Committed { leftovers },
+            kind: FailureKind::Committed { leftovers, .. },
             message,
             ..
         }) => {
@@ -1002,7 +1007,18 @@ fn settle(target: &Target) -> Result<Pending> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // Only a cleanup remnant lacks its manifest; anything still
                 // holding transaction files cannot be attributed to a store.
-                if discard(&work).is_err() && work.exists() {
+                if fs::read_dir(&work).is_ok_and(|mut entries| {
+                    entries.any(|e| {
+                        e.is_ok_and(|e| {
+                            let n = e.file_name();
+                            let n = n.to_string_lossy();
+                            ["original-", "stage-", "claim-"]
+                                .iter()
+                                .any(|prefix| n.starts_with(prefix))
+                        })
+                    })
+                }) || (discard(&work).is_err() && work.exists())
+                {
                     bail!(
                         "an unfinished metadata transaction left {} without its {MANIFEST}; move the files you need back into .skills-meta, then remove the directory",
                         work.display()
@@ -1914,11 +1930,12 @@ mod tests {
         let captured = foreign.clone();
         let error = with_hook(
             Box::new(move |step, index, path| {
-                if (step, index) == (Step::Publish, 1) {
-                    let work = path.parent().unwrap();
-                    let occupied = work.join("claimed-0");
+                if step == Step::Revalidate {
+                    let occupied = path.join("claim-0-0");
                     fs::write(&occupied, b"foreign claim")?;
                     *captured.borrow_mut() = Some(occupied);
+                }
+                if (step, index) == (Step::Publish, 1) {
                     return Err(std::io::Error::other("stop"));
                 }
                 Ok(())
@@ -2296,6 +2313,17 @@ mod tests {
     }
 
     #[test]
+    fn missing_manifest_preserves_recovery_material() {
+        let temp = DownloadDir::new("missing-manifest").unwrap();
+        let tags = TagStore::new(temp.path());
+        tags.save(&tag("a", &[])).unwrap();
+        let work = fake_transaction(temp.path(), "tags", dead_pid(), &[]);
+        fs::remove_file(work.join(MANIFEST)).unwrap();
+        assert!(tags.list().is_err());
+        assert!(work.join("original-0").exists());
+        assert!(work.join("stage-0").exists());
+    }
+    #[test]
     fn interrupted_transactions_are_refused_and_abandoned_staging_removed() {
         let temp = DownloadDir::new("file-set-interrupted").unwrap();
         let tags = TagStore::new(temp.path());
@@ -2364,6 +2392,7 @@ mod tests {
         tags.save(&tag("a", &[])).unwrap();
         let work = fake_transaction(temp.path(), "tags", std::process::id(), &[PUBLISHING]);
         let running = pretend_running(&work);
+        let started = Instant::now();
         let finisher = {
             let work = work.clone();
             std::thread::spawn(move || {
@@ -2372,7 +2401,6 @@ mod tests {
                 drop(running);
             })
         };
-        let started = Instant::now();
         assert_eq!(tags.list().unwrap().len(), 1);
         assert!(started.elapsed() >= Duration::from_millis(250));
         finisher.join().unwrap();

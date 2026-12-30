@@ -262,3 +262,48 @@ fn legacy_config_error_names_the_expected_schema_and_the_file_once() {
         "{error}"
     );
 }
+
+#[test]
+fn migration_preserves_presets_when_only_case_or_unicode_encoding_changes() {
+    let temp = skills::ops::DownloadDir::new("preset-spelling").unwrap();
+    let root = temp.path();
+    let dir = root.join(".skills-meta/presets");
+    fs::create_dir_all(&dir).unwrap();
+
+    // On a normalization-insensitive volume the two spellings already
+    // refer to one file, even before migration publishes the new name.
+    let cases = [("daily", "Daily"), ("cafe\u{301}", "café")];
+    let mut aliases = 0;
+    for (old, name) in cases {
+        let original = dir.join(format!("{old}.toml"));
+        let destination = dir.join(format!("{name}.toml"));
+        fs::write(
+            &original,
+            format!("# keep this comment\nname = '{name}'\nskills = ['review']\n"),
+        )
+        .unwrap();
+        if destination.try_exists().unwrap() {
+            aliases += 1;
+        }
+    }
+    // A passing macOS CI run must actually exercise a native alias.
+    if cfg!(target_os = "macos") && std::env::var_os("GITHUB_ACTIONS").is_some() {
+        assert!(aliases > 0, "run this test on a standard APFS volume");
+    }
+
+    let ws = Workspace::open(root).unwrap();
+    let backup = &ws.migration.as_ref().unwrap().backup_dir;
+    for (old, name) in cases {
+        let preset = ws.presets.load(name).unwrap().unwrap();
+        assert_eq!(preset.name, name);
+        assert_eq!(preset.skills, ["review"]);
+        let updated = fs::read_to_string(dir.join(format!("{name}.toml"))).unwrap();
+        assert!(updated.contains("# keep this comment"));
+        assert_eq!(
+            fs::read_to_string(backup.join("presets").join(format!("{old}.toml"))).unwrap(),
+            format!("# keep this comment\nname = '{name}'\nskills = ['review']\n")
+        );
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), cases.len());
+    assert_fixed_point(root, "equivalent preset paths");
+}

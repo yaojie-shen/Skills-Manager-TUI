@@ -170,6 +170,7 @@ impl PresetsView {
 
     /// Land on `name` once it shows up in the list.
     pub fn select(&mut self, name: &str) {
+        self.filter = super::filter::Filter::default();
         self.pending = Some(name.to_string());
     }
 
@@ -217,6 +218,9 @@ impl PresetsView {
     }
 
     fn remove_members(&self, keys: Vec<String>) -> Vec<Action> {
+        if keys.is_empty() {
+            return vec![Action::Error("No selected skills".into())];
+        }
         let Some(preset) = self.selected() else {
             return vec![];
         };
@@ -255,14 +259,7 @@ impl PresetsView {
 
     /// Match the Tags sidebar while keeping package membership counts.
     fn preset_card(&self, p: &Preset, ctx: &Ctx, inner_w: usize) -> Vec<Line<'static>> {
-        group::sidebar_card(
-            &p.name,
-            p.members().len(),
-            p.description.as_deref(),
-            group::preset_fill(p, ctx),
-            inner_w,
-            ctx,
-        )
+        group::preset_card(p, ctx, inner_w, None)
     }
 
     fn draw_presets(&mut self, f: &mut Frame, area: Rect, ctx: &Ctx) {
@@ -382,6 +379,14 @@ impl View for PresetsView {
                     0,
                 ),
                 Item::new(
+                    Command::Deploy,
+                    "Deploy or bundle preset",
+                    KeyCode::Char('b'),
+                    true,
+                    "",
+                    0,
+                ),
+                Item::new(
                     Command::Matrix,
                     "Deployment matrix",
                     KeyCode::Char('m'),
@@ -437,16 +442,10 @@ impl View for PresetsView {
             return None;
         }
         let view = &mut self.skill_search.as_mut()?.1;
-        let mut request = view.context_menu(x, y, ctx)?;
-        request.items.retain(|item| item.command != Command::Accept);
-        for item in &mut request.items {
-            if item.command == Command::Remove {
-                item.label = "Remove from preset".into();
-            }
-        }
+        view.context_menu(x, y, ctx)?;
         self.focus = SplitFocus::Members;
         self.filter.editing = false;
-        Some(request)
+        self.actions_menu(ctx)
     }
     fn context_execute(&mut self, target: &Target, command: Command, ctx: &Ctx) -> Vec<Action> {
         if let Target::Preset(name) = target {
@@ -456,6 +455,7 @@ impl View for PresetsView {
                 )];
             }
             return match command {
+                Command::Deploy => self.with_selected(|p| Modal::batch_deploy(p.members(), ctx)),
                 Command::EditMembers => self.add_members(ctx),
                 Command::Matrix => {
                     self.matrix.open(ctx);
@@ -659,6 +659,7 @@ impl View for PresetsView {
                 }
                 vec![]
             }
+            KeyCode::Char('b') => self.with_selected(|p| Modal::batch_deploy(p.members(), ctx)),
             KeyCode::Char('c') => vec![Action::OpenModal(Box::new(Modal::new_preset()))],
             KeyCode::Char('C') => {
                 if let Some(p) = self.selected() {
@@ -701,6 +702,19 @@ impl View for PresetsView {
         let at = (m.column, m.row).into();
         let pressing = m.kind == MouseEventKind::Down(MouseButton::Left);
         let dragging = m.kind == MouseEventKind::Drag(MouseButton::Left);
+        if (pressing && self.list_track.hit(m.column, m.row)) || (dragging && self.list_drag) {
+            self.list_drag = true;
+            self.focus = SplitFocus::Groups;
+            self.filter.editing = false;
+            if let Some(row) = self.list_track.index_at(m.row, self.list.grid_rows()) {
+                self.list.select_row(row);
+            }
+            return vec![];
+        }
+        if !dragging {
+            self.list_drag = false;
+        }
+
         if self.tag_area.contains(at) {
             return vec![];
         }
@@ -724,22 +738,17 @@ impl View for PresetsView {
             }
             return vec![];
         }
-        if (pressing && self.list_track.hit(m.column, m.row)) || (dragging && self.list_drag) {
-            self.list_drag = true;
-            self.focus = SplitFocus::Groups;
-            self.filter.editing = false;
-            if let Some(row) = self.list_track.index_at(m.row, self.list.grid_rows()) {
-                self.list.select_row(row);
-            }
-            return vec![];
-        }
-        if !dragging {
-            self.list_drag = false;
-        }
         if pressing && self.left.contains(at) {
             self.focus = SplitFocus::Groups;
             self.filter.editing = false;
-            self.list.click(m.column, m.row);
+            if let Some((_, true)) = self.list.click(m.column, m.row) {
+                self.refresh_groups(ctx);
+                self.ensure_skill_search(ctx);
+                self.focus = SplitFocus::Members;
+                if let Some((_, view)) = &mut self.skill_search {
+                    view.focus_list();
+                }
+            }
         }
         vec![]
     }
@@ -813,6 +822,7 @@ impl View for PresetsView {
             &[
                 ("↑↓/j/k", "select"),
                 ("a", "actions"),
+                ("b", "deploy / bundle"),
                 ("c", "create"),
                 ("x", "delete preset"),
                 ("Enter/→", "members"),

@@ -1,5 +1,5 @@
 ---
-const zh = Astro.currentLocale === 'zh-cn';
+const zh = Astro.locals.starlightRoute.locale === 'zh-cn';
 const lightLabel = zh ? '切换到浅色主题' : 'Switch to light theme';
 const darkLabel = zh ? '切换到深色主题' : 'Switch to dark theme';
 ---
@@ -41,7 +41,7 @@ const darkLabel = zh ? '切换到深色主题' : 'Switch to dark theme';
       const radius = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
       const change = () => {
         document.documentElement.dataset.theme = next;
-        localStorage.setItem('starlight-theme', next);
+        try { localStorage.setItem('starlight-theme', next); } catch { /* Storage can be disabled. */ }
         updateThemeButtons(next);
       };
       if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) {

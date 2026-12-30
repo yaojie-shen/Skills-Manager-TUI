@@ -70,4 +70,4 @@ skills sync configure git@github.com:YOUR-ACCOUNT/YOUR-BACKUP.git --branch main
 
 同步会在合并远程更新前保存本地工作。发生冲突时，程序会尝试中止 merge，并保留本地备份提交。检查 Git 状态，明确解决仓库状态后再手动重试。网络或认证失败可能留下待提交的修改或待推送的提交；Library 命令成功不代表远程备份已经成功。
 
-运行时路径 `.skills-meta/.sync`、`.skills-meta/.staging`、`.skills-meta/.repair-backups`、`.skills-meta/.metadata.lock` 和 `.skills-meta/backups` 会通过 Git 本地 exclude 排除；普通 Git ignore 规则同样生效。被忽略的内容不会备份。[故障排查](../troubleshooting/)说明了无需 force-push 或 `reset --hard` 的恢复方式。
+运行时路径 `.skills-meta/.sync`、`.skills-meta/.staging`、`.skills-meta/.bundle-cache`、`.skills-meta/.repair-backups`、`.skills-meta/.metadata.lock` 和 `.skills-meta/backups` 会通过 Git 本地 exclude 排除；普通 Git ignore 规则同样生效。被忽略的内容不会备份。[故障排查](../troubleshooting/)说明了无需 force-push 或 `reset --hard` 的恢复方式。

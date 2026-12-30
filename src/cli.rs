@@ -1,6 +1,7 @@
 //! Command-line interface over shared Library workflows. Output is
 //! human-readable by default and JSON with `--json`.
 
+mod bundle;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
@@ -127,9 +128,15 @@ pub enum Command {
     },
     /// Update skills from their remote sources
     Update(UpdateArgs),
-    /// Link skills into agent directories
+    /// Package skills as one Router entry and load members on demand
+    #[command(visible_alias = "router")]
+    Bundle {
+        #[command(subcommand)]
+        command: bundle::Command,
+    },
+    /// Link skills to .agents and .claude globally or with --local/--project. Use --agent for advanced targets
     Deploy(DeployArgs),
-    /// Remove links from agent directories
+    /// Remove matching links in both directories or selected --agent targets
     Undeploy(DeployArgs),
     /// Synchronize the entire root with its Git remote
     #[command(
@@ -166,7 +173,11 @@ impl Command {
                     })
                     .collect(),
             ),
-            Self::Deploy(args) | Self::Undeploy(args) => Some(args.agents.clone()),
+            Self::Deploy(args) | Self::Undeploy(args)
+                if !args.agents.is_empty() || args.all_agents =>
+            {
+                Some(args.agents.clone())
+            }
             Self::Install(args) if !args.deploy_to.is_empty() => Some(args.deploy_to.clone()),
             Self::Preset(PresetArgs {
                 command:
@@ -590,6 +601,7 @@ impl Cli {
                 | Command::Rename { .. }
                 | Command::SetSource(_),
             ) => Some(Library),
+            Some(Command::Bundle { command }) => command.scope(),
             Some(Command::Tag(a)) if !matches!(a.command, TagCommand::List { .. }) => Some(Library),
             Some(Command::Note(a)) if !matches!(a.command, NoteCommand::Get { .. }) => {
                 Some(Library)
@@ -664,9 +676,10 @@ pub fn run(cli: Cli) -> Result<()> {
         .map(|(scope, ws)| scope.guard(ws, "CLI Library mutation"))
         .transpose()?
         .flatten();
-    let result = run_command(cli);
+    let mut changed = false;
+    let result = run_command(cli, &mut changed);
     drop(guard);
-    if result.is_ok()
+    if (result.is_ok() || changed)
         && scope.is_some_and(skills::ops::MutationScope::changes_library)
         && let Some(ws) = &ws
         && let Err(e) = skills::ops::sync::automatic(ws)
@@ -684,7 +697,7 @@ fn print_migration_notice(report: Option<&skills::migration::MigrationReport>) {
     }
 }
 
-fn run_command(cli: Cli) -> Result<()> {
+fn run_command(cli: Cli, changed: &mut bool) -> Result<()> {
     if matches!(
         &cli.command,
         Some(Command::Agents(AgentsArgs {
@@ -704,7 +717,14 @@ fn run_command(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    let mut ws = cli.workspace()?;
+    let mut ws = if let Some(Command::Bundle { command }) = &cli.command
+        && let Some(root) = command.entry_root()?
+    {
+        anyhow::ensure!(cli.root.is_none(), "use --from or --root, not both");
+        Workspace::open(&root)?
+    } else {
+        cli.workspace()?
+    };
     let project = cli.deployment_project()?;
     if let Some(requested) = cli.command.as_ref().and_then(Command::deployment_agents) {
         ws = skills::ops::targets::deployment_workspace(&ws, project.as_deref(), &requested)?;
@@ -781,7 +801,7 @@ fn run_command(cli: Cli) -> Result<()> {
             let m = edit::accept(&ctx.ws, &skill)?;
             ctx.out(&m, || println!("baseline updated for {skill}"))
         }
-        Command::Install(a) => cmd_install(&ctx, a),
+        Command::Install(a) => cmd_install(&ctx, a, changed),
         Command::Adopt { path, name } => {
             let key = install::adopt(&ctx.ws, &path, name.as_deref())?;
             ctx.out(&serde_json::json!({"adopted": key}), || {
@@ -845,7 +865,13 @@ fn run_command(cli: Cli) -> Result<()> {
                     for entry in &entries {
                         println!(
                             "{}: {}",
-                            plain_text(entry["path"].as_str().unwrap_or("."), true),
+                            plain_text(
+                                entry["path"]
+                                    .as_str()
+                                    .filter(|p| !p.is_empty())
+                                    .unwrap_or("."),
+                                true
+                            ),
                             entry["state"]["kind"].as_str().unwrap_or("")
                         );
                     }
@@ -897,7 +923,8 @@ fn run_command(cli: Cli) -> Result<()> {
                 }
             })
         }
-        Command::Update(a) => cmd_update(&ctx, a),
+        Command::Update(a) => cmd_update(&ctx, a, changed),
+        Command::Bundle { command } => bundle::run(&ctx, command),
         Command::Deploy(a) => cmd_deploy(&ctx, a, true),
         Command::Undeploy(a) => cmd_deploy(&ctx, a, false),
         Command::Sync { dry_run, command } => {
@@ -992,7 +1019,7 @@ fn cmd_list(ctx: &Ctx, a: ListArgs) -> Result<()> {
     };
     let mut input = a.query.join(" ");
     for t in &a.tag {
-        input.push_str(&format!(" tag:{t}"));
+        input.push_str(&format!(" tag:{}", serde_json::to_string(t)?));
     }
     for g in &a.agent {
         input.push_str(&format!(" agent:{g}"));
@@ -1093,7 +1120,10 @@ fn cmd_show(ctx: &Ctx, key: &str, verify: bool) -> Result<()> {
     // reconciliation did not need its content for a status comparison.
     let mut detail = r.clone();
     if verify && detail.name.is_some() && detail.current_hash.is_none() {
-        detail.current_hash = skills::hash::hash_directory(&detail.path).ok();
+        detail.current_hash = Some(
+            skills::hash::hash_directory(&detail.path)
+                .with_context(|| format!("verifying {key}"))?,
+        );
     }
     let r = &detail;
     ctx.out(r, || {
@@ -1156,7 +1186,7 @@ fn indent(s: &str) -> String {
 
 fn status_detail(s: &SkillStatus) -> String {
     match s {
-        SkillStatus::MissingBaseline => "repository (missing baseline)".into(),
+        SkillStatus::MissingBaseline => "missing-baseline".into(),
         SkillStatus::Renamed { to } => format!("renamed? -> {to}"),
         SkillStatus::Invalid { reason } => format!("invalid: {reason}"),
         SkillStatus::CorruptMeta { error } => format!("corrupt-meta: {error}"),
@@ -1297,7 +1327,10 @@ fn cmd_tag(ctx: &Ctx, c: TagCommand) -> Result<()> {
         }
         TagCommand::List { skill: None } => {
             let snap = ctx.ws.inventory()?;
-            let tags = snap.all_tags();
+            let mut tags = snap.all_tags();
+            for tag in &ctx.ws.config.tags {
+                tags.entry(tag.name.clone()).or_insert(0);
+            }
             ctx.out(&tags, || {
                 for (t, n) in &tags {
                     println!("{t:<20} {n}");
@@ -1361,7 +1394,7 @@ fn cmd_note(ctx: &Ctx, c: NoteCommand) -> Result<()> {
             ctx.out(&m, || println!("note cleared on {skill}"))
         }
         NoteCommand::Edit { skill } => {
-            let m = ctx.ws.meta.load(&skill)?.unwrap_or_default();
+            let m = edit::note_metadata(&ctx.ws, &skill)?;
             match edit_in_editor(m.note.as_deref().unwrap_or(""))? {
                 Some(text) => {
                     let m = edit::note_set(&ctx.ws, &skill, Some(&text))?;
@@ -1376,10 +1409,13 @@ fn cmd_note(ctx: &Ctx, c: NoteCommand) -> Result<()> {
 /// An unchanged temporary file is a no-op, including an editor's successful
 /// discard command (such as `:q!`). Failed editors never supply text to save.
 pub fn edit_in_editor(initial: &str) -> Result<Option<String>> {
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".into());
-    let path = std::env::temp_dir().join(format!("skills-note-{}.md", std::process::id()));
+    let editor = ["VISUAL", "EDITOR"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .find(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "vi".into());
+    let temp = skills::ops::DownloadDir::new("note")?;
+    let path = temp.path().join("note.md");
     std::fs::write(&path, initial)?;
     let outcome = (|| {
         let status = std::process::Command::new("sh")
@@ -1399,7 +1435,7 @@ pub fn edit_in_editor(initial: &str) -> Result<Option<String>> {
     outcome
 }
 
-fn cmd_install(ctx: &Ctx, a: InstallArgs) -> Result<()> {
+fn cmd_install(ctx: &Ctx, a: InstallArgs, changed: &mut bool) -> Result<()> {
     let r = install::parse_ref(&a.reference, a.branch.as_deref(), a.subpath.as_deref())?;
     if r.is_remote() {
         if let Some(name) = &a.source_name {
@@ -1470,14 +1506,12 @@ fn cmd_install(ctx: &Ctx, a: InstallArgs) -> Result<()> {
             let mut names = BTreeMap::new();
             for pair in &a.local_names {
                 let (path, name) = pair.split_once('=').context("expected PATH=NAME")?;
-                names.insert(
-                    if path == "." {
-                        String::new()
-                    } else {
-                        path.into()
-                    },
-                    name.into(),
+                let path = if path == "." { "" } else { path };
+                anyhow::ensure!(
+                    paths.iter().any(|p| p == path),
+                    "{path} is not a selected skill path"
                 );
+                names.insert(path.to_owned(), name.into());
             }
             if let Some(name) = &a.name {
                 if paths.len() != 1 {
@@ -1492,11 +1526,26 @@ fn cmd_install(ctx: &Ctx, a: InstallArgs) -> Result<()> {
                 }
             })?;
 
+            *changed = !keys.is_empty();
             let deployment = if a.deploy_to.is_empty() {
                 None
             } else {
                 let snap = ctx.ws.scan_for_links()?;
-                let plan = deploy::plan_deploy(&ctx.ws, &snap, &keys, &a.deploy_to)?;
+                let selected: Vec<_> = snap
+                    .skills
+                    .iter()
+                    .filter(|r| {
+                        r.status.is_present()
+                            && (keys.contains(&r.key)
+                                || r.source.as_ref().is_some_and(|s| {
+                                    paths
+                                        .iter()
+                                        .any(|path| fetched.repository.matches_source(s, path))
+                                }))
+                    })
+                    .map(|r| r.key.clone())
+                    .collect();
+                let plan = deploy::plan_deploy(&ctx.ws, &snap, &selected, &a.deploy_to)?;
                 Some(execute_actions(ctx, &snap, &plan, false)?)
             };
             ctx.out(
@@ -1541,6 +1590,7 @@ fn cmd_install(ctx: &Ctx, a: InstallArgs) -> Result<()> {
         return print_listing(ctx, None, &format!("{shown} — {hint}"), &choices, &invalid);
     }
     let key = install::install(&ctx.ws, &r, a.name.as_deref())?;
+    *changed = true;
     let deployment = if a.deploy_to.is_empty() {
         None
     } else {
@@ -1649,7 +1699,7 @@ fn cmd_check(ctx: &Ctx, skill: Option<String>, all: bool, repo: Option<String>) 
     Ok(())
 }
 
-fn cmd_update(ctx: &Ctx, a: UpdateArgs) -> Result<()> {
+fn cmd_update(ctx: &Ctx, a: UpdateArgs, changed: &mut bool) -> Result<()> {
     eprintln!("Scanning installed skills …");
     let snap = ctx.ws.inventory()?;
     let keys: Vec<String> = if let Some(alias) = &a.repo {
@@ -1722,8 +1772,14 @@ fn cmd_update(ctx: &Ctx, a: UpdateArgs) -> Result<()> {
             failed += 1;
             prepared.cleanup();
         } else {
+            let take = if prepared.status == "repository" {
+                None
+            } else {
+                take
+            };
             match update::apply(&ctx.ws, &prepared, take.unwrap_or_default(), &per_file) {
                 Ok(()) => {
+                    *changed |= take != Some(Take::Local);
                     entry["result"] = if take == Some(Take::Local) {
                         "skipped-local"
                     } else {
@@ -1734,6 +1790,7 @@ fn cmd_update(ctx: &Ctx, a: UpdateArgs) -> Result<()> {
                 Err(error) => {
                     prepared.cleanup();
                     entry["result"] = "error".into();
+                    eprintln!("  {k}: {error:#}");
                     entry["error"] = format!("{error:#}").into();
                     failed += 1;
                 }
@@ -1744,9 +1801,6 @@ fn cmd_update(ctx: &Ctx, a: UpdateArgs) -> Result<()> {
     }
     ctx.out(&report, || {
         for e in &report {
-            if let Some(reason) = e["reason"].as_str() {
-                println!("{}: {reason}", e["skill"].as_str().unwrap_or(""));
-            }
             if let Some(new) = e["new_skills"].as_array()
                 && !new.is_empty()
             {
@@ -1805,6 +1859,14 @@ fn resolve_agents(ctx: &Ctx, agents: &[String], all: bool) -> Result<Vec<String>
 fn cmd_deploy(ctx: &Ctx, a: DeployArgs, on: bool) -> Result<()> {
     if a.skills.is_empty() {
         bail!("pass at least one skill");
+    }
+    if a.agents.is_empty() && !a.all_agents {
+        return bundle::paired_deploy(
+            ctx,
+            skills::ops::paired::Selection::Skills(a.skills),
+            on,
+            a.dry_run,
+        );
     }
     let agents = resolve_agents(ctx, &a.agents, a.all_agents)?;
     let snap = ctx.ws.scan_for_links()?;
@@ -2040,7 +2102,9 @@ fn cmd_agents(ctx: &Ctx, c: Option<AgentsCommand>) -> Result<()> {
                 (None, Some(skills_dir)) => skills::config::AgentConfig {
                     key: agent.clone(),
                     name: agent,
-                    skills_dir,
+                    skills_dir: paths::contract_tilde(&skills::util::normalize(
+                        &std::env::current_dir()?.join(paths::expand_tilde(&skills_dir)),
+                    )),
                 },
                 (None, None) => skills::agents::BUILTINS
                     .iter()
@@ -2076,7 +2140,7 @@ fn cmd_agents(ctx: &Ctx, c: Option<AgentsCommand>) -> Result<()> {
                 .iter()
                 .filter(|a| agent.as_deref().map(|k| k == a.key).unwrap_or(true))
                 .collect();
-            if reports.is_empty() {
+            if agent.is_some() && reports.is_empty() {
                 bail!("unknown agent");
             }
             ctx.out(&reports, || {

@@ -225,7 +225,17 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// Never leave the foreground program waiting for a paste terminator.
+    pub fn write_paste(&mut self, bytes: &[u8]) {
+        self.flush();
+        if bytes.len() > CAPACITY - self.pending.len() {
+            self.overflow = true;
+            return;
+        }
+        self.write(bytes);
+    }
     pub fn write(&mut self, bytes: &[u8]) {
+        self.flush();
         let count = bytes.len().min(CAPACITY - self.pending.len());
         self.pending.extend(&bytes[..count]);
         self.overflow |= count != bytes.len();
@@ -233,6 +243,10 @@ impl Session {
     }
 
     pub fn flush(&mut self) {
+        if self.pending.is_empty() && self.overflow_reported {
+            self.overflow = false;
+            self.overflow_reported = false;
+        }
         while !self.pending.is_empty() {
             let bytes = self.pending.as_slices().0;
             let n =

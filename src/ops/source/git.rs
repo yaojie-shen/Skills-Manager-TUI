@@ -68,7 +68,6 @@ pub(super) fn latest_revision(url: &str, branch: Option<&str>) -> Result<String>
         refs.iter()
             .find_map(|(name, sha)| (*name == candidate).then(|| (*sha).to_string()))
     })
-    .or_else(|| refs.first().map(|(_, sha)| (*sha).to_string()))
     .with_context(|| format!("no ref {refspec} at {url}"))
 }
 

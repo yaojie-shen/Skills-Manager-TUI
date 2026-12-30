@@ -5,11 +5,7 @@ use crate::tui::theme::Theme;
 use crate::tui::widgets::{CardGrid, ScrollTrack, fit, pad, render_vertical_scrollbar, width};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::{
-    Frame,
-    layout::{Margin, Rect},
-    widgets::BorderType,
-};
+use ratatui::{Frame, layout::Rect};
 use skills::preset::Preset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,26 +114,34 @@ fn card_lines(
     lines
 }
 
-/// Fixed skill packages share their identity badge with skill metadata.
+/// Unscoped previews use the same card as the Presets sidebar. A
+/// coverage label uses the package badge and an installed/total count.
 pub fn preset_card(
     preset: &Preset,
     ctx: &Ctx,
     columns: usize,
     coverage: Option<(usize, usize)>,
 ) -> Vec<Line<'static>> {
-    let count = match coverage {
-        Some((installed, total)) => format!("{installed}/{total} skills"),
-        None => format!("{} skills", preset.members().len()),
-    };
-    card_lines(
-        Kind::Preset,
-        &preset.name,
-        &count,
-        preset.description.as_deref(),
-        preset_fill(preset, ctx),
-        columns,
-        ctx,
-    )
+    let fill = preset_fill(preset, ctx);
+    match coverage {
+        None => sidebar_card(
+            &preset.name,
+            preset.members().len(),
+            preset.description.as_deref(),
+            fill,
+            columns,
+            ctx,
+        ),
+        Some((installed, total)) => card_lines(
+            Kind::Preset,
+            &preset.name,
+            &format!("{installed}/{total} skills"),
+            preset.description.as_deref(),
+            fill,
+            columns,
+            ctx,
+        ),
+    }
 }
 
 /// Borders, identity and an optional description.
@@ -151,26 +155,9 @@ pub fn fit_preset_card(mut lines: Vec<Line<'static>>, rows: u16) -> Vec<Line<'st
     lines
 }
 
-/// Packages have square borders; their focus and padding match the card grid.
+/// Use the same border and padding for the swatch and the sidebar.
 pub fn preset_frame(f: &mut Frame, area: Rect, selected: bool, focused: bool, ctx: &Ctx) -> Rect {
-    let th = &ctx.settings.theme;
-    let border = if selected && focused {
-        th.accent().add_modifier(Modifier::BOLD)
-    } else if selected {
-        th.bold()
-    } else {
-        Style::default().fg(th.border)
-    };
-    let block = th
-        .block("", selected && focused)
-        .border_type(BorderType::Plain)
-        .border_style(border);
-    let inner = block.inner(area).inner(Margin {
-        horizontal: 1,
-        vertical: 0,
-    });
-    f.render_widget(block, area);
-    inner
+    super::layout::frame(f, area, selected, focused, &ctx.settings.theme)
 }
 
 /// Filled labels own their palette: ANSI colours can be remapped by the
@@ -607,7 +594,23 @@ mod tests {
                 let lines = preset_card(&preset, &ctx, 40, None);
                 assert_eq!(usize::from(preset_card_height(&preset)), lines.len() + 2);
                 assert!(lines[0].to_string().ends_with(&format!("{total} skills")));
-                assert!(lines[0].to_string().starts_with(Kind::Preset.marker(&ctx)));
+                assert_eq!(
+                    lines,
+                    sidebar_card(
+                        &preset.name,
+                        total,
+                        preset.description.as_deref(),
+                        preset_fill(&preset, &ctx),
+                        40,
+                        &ctx
+                    )
+                );
+                let covered = preset_card(&preset, &ctx, 40, Some((1, total)));
+                assert!(
+                    covered[0]
+                        .to_string()
+                        .starts_with(Kind::Preset.marker(&ctx))
+                );
                 assert_eq!(
                     lines[0].spans.last().unwrap().style,
                     settings.theme.skill_count()

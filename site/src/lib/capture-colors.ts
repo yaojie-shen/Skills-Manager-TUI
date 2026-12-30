@@ -12,18 +12,19 @@ export const captureColors: Record<string, [string, string]> = {
   '#000000': ['#000000', '#000000'],
   '#f0f2f6': ['#111214', '#f0f2f6'],
   '#8c8c8c': ['#5e615e', '#8c8c8c'],
-  '#5b8def': ['#315eaa', '#5b8def'],
+  '#70a0e0': ['#315eaa', '#70a0e0'],
   '#9b89ac': ['#6f5c80', '#9b89ac'],
   '#b87e54': ['#87532f', '#b87e54'],
-  '#c678dd': ['#833a9c', '#c678dd'],
-  '#e5a84b': ['#805600', '#e5a84b'],
+  '#c090c8': ['#833a9c', '#c090c8'],
+  '#e0b850': ['#805600', '#e0b850'],
 };
 
 const lightBackgrounds: Record<string, string> = {
   '#2c323c': '#e4e6e7',
-  '#5b8def': '#b9cdf2',
-  '#c678dd': '#dfb9e8',
-  '#e5a84b': '#f1d59a',
+  '#8c8c8c': '#cbcdca',
+  '#70a0e0': '#b9cdf2',
+  '#c090c8': '#dfb9e8',
+  '#e0b850': '#f1d59a',
   cyan: '#a8e3e7',
 };
 

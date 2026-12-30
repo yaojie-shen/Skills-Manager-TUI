@@ -57,7 +57,7 @@ fn safety(root: &Path) -> Result<()> {
         let kind = entry.file_type();
         if kind.is_symlink() {
             let target = std::fs::read_link(entry.path())?;
-            if link_escapes(relative, &target) {
+            if link_escapes(root, relative, &target) {
                 bail!(
                     "skill symlink {} escapes the skill directory (target {})",
                     relative.display(),
@@ -74,16 +74,21 @@ fn safety(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn link_escapes(link: &Path, target: &Path) -> bool {
-    let mut depth = link
-        .parent()
-        .map_or(0, |parent| parent.components().count());
+fn link_escapes(root: &Path, link: &Path, target: &Path) -> bool {
+    let mut path = link.parent().unwrap_or(Path::new("")).to_owned();
     for component in target.components() {
         match component {
             Component::CurDir => {}
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir if depth > 0 => depth -= 1,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return true,
+            Component::Normal(part) => path.push(part),
+            Component::ParentDir => {
+                // A link may point to an ancestor. Never cancel such a
+                // component lexically, even if the final target is missing.
+                if path.as_os_str().is_empty() || root.join(&path).is_symlink() {
+                    return true;
+                }
+                path.pop();
+            }
+            Component::RootDir | Component::Prefix(_) => return true,
         }
     }
     false
@@ -104,8 +109,13 @@ mod tests {
         fs::write(root.join("resources/data"), "data").unwrap();
         std::os::unix::fs::symlink("resources/data", root.join("inside")).unwrap();
         std::os::unix::fs::symlink("../inside", root.join("resources/also-inside")).unwrap();
+        std::os::unix::fs::symlink("resources/../inside", root.join("via-real-directory")).unwrap();
         safety(root).unwrap();
 
+        std::os::unix::fs::symlink(".", root.join("p")).unwrap();
+        std::os::unix::fs::symlink("p/../outside", root.join("indirect")).unwrap();
+        assert!(safety(root).is_err());
+        fs::remove_file(root.join("indirect")).unwrap();
         std::os::unix::fs::symlink("../outside", root.join("escape")).unwrap();
         let error = safety(root).unwrap_err().to_string();
         assert!(error.contains("escape") && error.contains("escapes"));

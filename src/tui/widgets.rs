@@ -276,15 +276,15 @@ pub fn popup_size(area: Rect, class: PopupClass, height: u16, minimum: (u16, u16
 /// Render on the surface itself when even a bordered content row cannot fit.
 /// Escape remains in the app-owned footer; this never takes that space away.
 pub fn popup_too_small(f: &mut Frame, size: PopupSize, theme: &Theme) {
-    let text = if size.outer.width >= 27 {
-        "Too small · resize terminal"
-    } else {
-        "Resize terminal"
-    };
     let area = if size.inner.is_empty() {
         size.outer
     } else {
         size.inner
+    };
+    let text = if area.width >= 27 {
+        "Too small · resize terminal"
+    } else {
+        "Resize terminal"
     };
     f.render_widget(Paragraph::new(text).style(theme.dim()), area);
 }
@@ -307,6 +307,33 @@ pub fn scrollbar_gutter(area: Rect) -> (Rect, Rect) {
 }
 
 /// Render a vertical scrollbar with total-content semantics in a dedicated gutter.
+/// A scroll offset runs only up to the first row of the final viewport.
+pub fn render_scroll_offset(
+    frame: &mut Frame,
+    track: Rect,
+    total: usize,
+    visible: usize,
+    offset: usize,
+    style: Style,
+) {
+    if track.is_empty() {
+        return;
+    }
+    OverlayClear.render(track, frame.buffer_mut());
+    if total > visible {
+        let mut state = ScrollbarState::new(total - visible + 1)
+            .position(offset)
+            .viewport_content_length(visible);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .style(style),
+            track,
+            &mut state,
+        );
+    }
+}
 pub fn render_vertical_scrollbar(
     frame: &mut Frame,
     track: Rect,
@@ -498,19 +525,20 @@ impl Input {
                 let i = self.byte_at(self.cursor);
                 self.value.drain(..i);
                 self.cursor = 0;
-                true
+                i > 0
             }
             KeyCode::Char('k') if ctrl => {
                 let i = self.byte_at(self.cursor);
+                let deleted = i < self.value.len();
                 self.value.truncate(i);
-                true
+                deleted
             }
             KeyCode::Char('w') if ctrl => {
                 let start = self.prev_word();
                 let (a, b) = (self.byte_at(start), self.byte_at(self.cursor));
                 self.value.drain(a..b);
                 self.cursor = self.cursor_after(a);
-                true
+                a < b
             }
             _ => false,
         }
@@ -609,6 +637,19 @@ impl Input {
         }
         while cursor_col(self.scroll, self.cursor) >= w.max(1) {
             self.scroll += 1;
+        }
+        let mut remaining = cursor_col(self.scroll, self.len());
+        for glyph in self
+            .value
+            .graphemes(true)
+            .rev()
+            .skip(self.len().saturating_sub(self.scroll))
+        {
+            remaining += width(glyph);
+            if remaining >= w {
+                break;
+            }
+            self.scroll -= 1;
         }
         let visible: String = self.value.graphemes(true).skip(self.scroll).collect();
         let line = if self.value.is_empty() && !placeholder.is_empty() {
@@ -1157,6 +1198,13 @@ mod tests {
         assert_eq!(terminal.backend().buffer()[(9, 0)].symbol(), " ");
     }
     #[test]
+    fn empty_control_edits_are_not_changes() {
+        let mut input = Input::default();
+        for c in ['u', 'k', 'w'] {
+            assert!(!input.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)));
+        }
+    }
+    #[test]
     fn input_edits_and_moves_by_extended_grapheme() {
         let key =
             |code| crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
@@ -1474,6 +1522,16 @@ impl CardGrid {
                 self.offset += 1;
             }
         }
+        let mut used: usize = self.heights[self.offset..]
+            .iter()
+            .map(|h| *h as usize)
+            .sum();
+        while self.offset > 0
+            && used + self.heights[self.offset - 1] as usize <= inner.height as usize
+        {
+            self.offset -= 1;
+            used += self.heights[self.offset] as usize;
+        }
     }
 
     /// Where item `i` is drawn, clipped at the viewport's bottom, or `None`
@@ -1483,7 +1541,7 @@ impl CardGrid {
     /// row out from the left rather than centring a ragged one.
     pub fn cell(&self, i: usize) -> Option<Rect> {
         if !self.heights.is_empty() {
-            if i < self.offset || i >= self.len {
+            if i < self.offset || i >= self.len.min(self.heights.len()) {
                 return None;
             }
             let y: usize = self.heights[self.offset..i]
