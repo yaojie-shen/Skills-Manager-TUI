@@ -110,8 +110,10 @@ fn right_click(app: &mut App, x: u16, y: u16) {
 fn expected_keys(request: &Request) -> &'static str {
     match &request.target {
         Target::Tag(_) => "edrmcx",
-        Target::Preset(_) => "emdr cx",
+        Target::Preset(_) => "ebmdr cx",
         Target::Repository(_) => "fuirx",
+        Target::Router(name) if name.is_empty() => "c",
+        Target::Router(_) => "env/toiubcdrx",
         Target::Entry { scope, .. } if scope.is_empty() => " Uax",
         Target::Entry { .. } => " xra",
         Target::Batch { .. } if request.items.last().unwrap().command == Command::Remove => "tpdx",

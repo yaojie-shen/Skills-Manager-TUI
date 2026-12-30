@@ -222,6 +222,7 @@ pub fn rename(ws: &Workspace, snap: &Snapshot, old: &str, new: &str) -> Result<V
         std::os::unix::fs::symlink(&to, &link)?;
         log.push(format!("relinked {a}/{new}"));
     }
+    crate::bundle::change_key(ws, old, Some(new))?;
     // Presets refer to skills by key.
     for mut p in ws.presets.list()? {
         if p.skills.iter().any(|s| s == old) {
@@ -492,6 +493,7 @@ fn remove_with_policy(
     if !keep_meta {
         // A kept metadata record represents a deliberately restorable Missing
         // skill, so keep its Tags and Preset memberships as well.
+        crate::bundle::change_key(ws, key, None)?;
         Config::rename_tag_skill(&ws.root, key, None)?;
         for p in ws.presets.list()? {
             if ws.presets.remove_skill(&p.name, key)? {

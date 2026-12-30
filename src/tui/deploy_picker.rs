@@ -1,5 +1,6 @@
 //! Staged agent deployment with an explicit destination scope.
 use super::components::choice_footer::{self, ChoiceEvent, ChoiceFocus};
+pub use super::quick::DeployPicker;
 use super::{
     app::{Action, Ctx, Hints},
     widgets::{Input, ListNav, PopupClass, PopupSurface, fit, popup_size, popup_too_small},
@@ -14,7 +15,7 @@ use ratatui::{
 use skills::{config::AgentConfig, ops::targets, reconcile::DeployState};
 use std::path::PathBuf;
 
-pub struct DeployPicker {
+pub struct AgentPicker {
     keys: Vec<String>,
     home: PathBuf,
     local_keys: std::collections::BTreeSet<String>,
@@ -29,15 +30,16 @@ pub struct DeployPicker {
     project_rect: Rect,
     buttons: [Rect; 2],
 }
-impl DeployPicker {
+impl AgentPicker {
     pub fn new(keys: Vec<String>, ctx: &Ctx) -> Self {
         Self::with_home(keys, ctx, skills::paths::expand_tilde("~"))
     }
     fn with_home(keys: Vec<String>, ctx: &Ctx, home: PathBuf) -> Self {
         let project = ctx
             .ws
-            .project
+            .inventory_project
             .clone()
+            .or_else(|| ctx.ws.project.clone())
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
         let mut picker = Self {
@@ -581,7 +583,7 @@ mod tests {
                 snap: &snap,
                 settings: &settings,
             };
-            let mut picker = DeployPicker::with_home(vec![], &ctx, root.path().join("fake-home"));
+            let mut picker = AgentPicker::with_home(vec![], &ctx, root.path().join("fake-home"));
             picker.error = Some("Destination unavailable".into());
             let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
             terminal.draw(|f| picker.draw(f, f.area(), &ctx)).unwrap();
@@ -628,7 +630,7 @@ mod tests {
             },
         };
         let mut picker =
-            DeployPicker::with_home(vec!["sample".into()], &ctx, project.with_extension("home"));
+            AgentPicker::with_home(vec!["sample".into()], &ctx, project.with_extension("home"));
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert_eq!(picker.pending_count(), 0);
         picker.key(key(KeyCode::Tab), &ctx);

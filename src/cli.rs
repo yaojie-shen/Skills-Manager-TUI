@@ -1,6 +1,7 @@
 //! Command-line interface over shared Library workflows. Output is
 //! human-readable by default and JSON with `--json`.
 
+mod bundle;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
@@ -127,9 +128,15 @@ pub enum Command {
     },
     /// Update skills from their remote sources
     Update(UpdateArgs),
-    /// Link skills into agent directories
+    /// Package skills as one Router entry and load members on demand
+    #[command(visible_alias = "router")]
+    Bundle {
+        #[command(subcommand)]
+        command: bundle::Command,
+    },
+    /// Link skills to .agents and .claude globally or with --local/--project. Use --agent for advanced targets
     Deploy(DeployArgs),
-    /// Remove links from agent directories
+    /// Remove matching links in both directories or selected --agent targets
     Undeploy(DeployArgs),
     /// Synchronize the entire root with its Git remote
     #[command(
@@ -166,7 +173,11 @@ impl Command {
                     })
                     .collect(),
             ),
-            Self::Deploy(args) | Self::Undeploy(args) => Some(args.agents.clone()),
+            Self::Deploy(args) | Self::Undeploy(args)
+                if !args.agents.is_empty() || args.all_agents =>
+            {
+                Some(args.agents.clone())
+            }
             Self::Install(args) if !args.deploy_to.is_empty() => Some(args.deploy_to.clone()),
             Self::Preset(PresetArgs {
                 command:
@@ -590,6 +601,7 @@ impl Cli {
                 | Command::Rename { .. }
                 | Command::SetSource(_),
             ) => Some(Library),
+            Some(Command::Bundle { command }) => command.scope(),
             Some(Command::Tag(a)) if !matches!(a.command, TagCommand::List { .. }) => Some(Library),
             Some(Command::Note(a)) if !matches!(a.command, NoteCommand::Get { .. }) => {
                 Some(Library)
@@ -704,7 +716,14 @@ fn run_command(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    let mut ws = cli.workspace()?;
+    let mut ws = if let Some(Command::Bundle { command }) = &cli.command
+        && let Some(root) = command.entry_root()?
+    {
+        anyhow::ensure!(cli.root.is_none(), "use --from or --root, not both");
+        Workspace::open(&root)?
+    } else {
+        cli.workspace()?
+    };
     let project = cli.deployment_project()?;
     if let Some(requested) = cli.command.as_ref().and_then(Command::deployment_agents) {
         ws = skills::ops::targets::deployment_workspace(&ws, project.as_deref(), &requested)?;
@@ -898,6 +917,7 @@ fn run_command(cli: Cli) -> Result<()> {
             })
         }
         Command::Update(a) => cmd_update(&ctx, a),
+        Command::Bundle { command } => bundle::run(&ctx, command),
         Command::Deploy(a) => cmd_deploy(&ctx, a, true),
         Command::Undeploy(a) => cmd_deploy(&ctx, a, false),
         Command::Sync { dry_run, command } => {
@@ -1805,6 +1825,14 @@ fn resolve_agents(ctx: &Ctx, agents: &[String], all: bool) -> Result<Vec<String>
 fn cmd_deploy(ctx: &Ctx, a: DeployArgs, on: bool) -> Result<()> {
     if a.skills.is_empty() {
         bail!("pass at least one skill");
+    }
+    if a.agents.is_empty() && !a.all_agents {
+        return bundle::paired_deploy(
+            ctx,
+            skills::ops::paired::Selection::Skills(a.skills),
+            on,
+            a.dry_run,
+        );
     }
     let agents = resolve_agents(ctx, &a.agents, a.all_agents)?;
     let snap = ctx.ws.scan_for_links()?;

@@ -5,6 +5,99 @@ description: "预览并管理 Library 到 Agent 目录的链接。"
 
 import DocsTuiCapture from '../../../../components/DocsTuiCapture.astro';
 
+## 一次部署到两个目录
+
+在 Library 选中一个技能，或按 `m` 后用空格多选。按 `d` 打开部署菜单。如果想用某个预设里的全部技能，选中预设后按 `b`。
+
+- **Global** 在 `~/.agents/skills` 和 `~/.claude/skills` 各建一个链接。
+- **Local** 在屏幕上显示的项目里创建这两处链接。按 `p` 可以改项目。默认用启动时的目录，也可以用 `--project DIR` 指定。即使在 Git 仓库的子目录里启动，也会保留这个子目录。
+- **Router** 打开 Router 列表。把技能加进 Router 时，不会单独部署这些技能。详见 [Router 标签页](#router-标签页)。
+- 想为某个 Agent 单独选目录，在部署菜单按 `a`。
+
+看过预览后按 `y` 确认。要卸载，选中 Global 或 Local，按 `u`。如果一个目录链接到另一个，程序只写一次。如果已有同名文件，或目录链接到了别处，程序会停下。若写到一半失败，程序会尝试撤回刚才的改动，并列出没能恢复的项目。
+
+```sh
+skills deploy hello-skill --dry-run
+skills deploy hello-skill
+skills --project ./demo deploy hello-skill
+skills --project ./demo undeploy hello-skill
+```
+
+## 多个技能共用一个入口
+
+**Router** 是一个入口技能。客户端只看到这个入口，把任务交给它查找，再只读取最合适的那个成员。新建的 Router 是平铺的。想缩小浏览或查找范围时，可以把成员放进 `docs/review` 这样的子目录，同一个技能也可以放在多个位置。
+
+### Router 标签页
+
+Router 是标签栏最后一个标签。用 Tab、Shift+Tab 或数字键 `7` 进入（隐藏 Tags 时是 `6`）。左侧列出全部 Router，右侧显示打开的那一个，不需要先在 Library 里选技能。还没有 Router 时，页面会直接说明，按 `c` 就能新建。
+
+| 按键 | 在 Router 列表 | 在 Router 内部 |
+| --- | --- | --- |
+| 回车、→ | 打开 Router | 进入子目录，或阅读成员的 `SKILL.md` |
+| `c` | 新建 Router，可以先留空 | 相同 |
+| `e` | 为根目录挑选技能 | 在可搜索的列表里为当前位置挑选技能。空格勾选，Tab 移到 Apply |
+| `n` | 新建空子目录，例如 `docs/review` | 相同，建在当前位置之下 |
+| 空格、`m` | | 标记成员，供 `v` 和 `x` 批量处理 |
+| `v` | | 把标记的或光标所在的成员移到另一个子目录。光标在子目录上时，移动或重命名该子目录 |
+| `x` | 删除 Router，成员仍留在 Library | 把成员或子目录移出 Router |
+| `/` | 筛选 Router | 筛选当前位置及其下的成员 |
+| `t` | 用一句任务测试整个 Router | 只在当前子目录内测试 |
+| `o`、`i`、`u` | 阅读入口、阅读索引、重建索引 | 相同 |
+| `b` | 部署或撤销入口，Global 或 Local | 相同 |
+| `d`、`r` | 修改描述、重命名 Router | 光标在子目录上时 `r` 重命名子目录 |
+| ←、Esc | 回到标签栏 | 先清除结果或标记，再回上一级 |
+| `Ctrl+Z`、`Ctrl+Y` | 撤销或重做上一次 Router 编辑 | 相同 |
+
+按 `a` 会以菜单列出同样的操作。成员行会显示：与名称不同的 key、来源、是否另外单独部署过、是否与另一个 key 指向同一个源文件。Library 里已不存在的成员会标为 unavailable，直到你恢复或移除它。任务测试给出 `match`、`ambiguous` 或 `no-match` 以及分数，与客户端看到的结果一致。
+
+子目录可以单独保存，不论有没有成员，也不论有几层。移走或移除最后一个成员后它仍然保留，只有用 `x` 移除或移动它时才会消失。重命名和删除前要先撤销入口的部署，因为链接用的是旧名字。重命名和修改描述会重写自动生成的入口文件。如果你手动改过入口文件，程序会停下，不会覆盖。
+
+`Ctrl+Z` 可以撤销本次会话里的 Router 编辑：新建、重命名、修改描述、删除 Router，增删和移动成员，新建、移动和移除子目录。每一步都会在确认后把整个定义和入口文件恢复成原样。只有 Router 仍是这一步写下的内容时才会执行。如果之后被命令行、另一个会话或手动编辑改过，撤销会说明原因，不写入任何内容。撤销新建或重命名时，还要先撤销入口的部署。部署是单独的一步，有自己的撤销。历史记录在退出程序后清空。
+
+任务测试用任务里的词去匹配每个成员的名称和描述，以及它在 Library 里的标签和备注。成员只有英文描述而任务用中文书写时（或者反过来），给它打上缺少的词作为标签即可，例如 `skills tag add video-asr 转写字幕`。整个过程不翻译，也不调用外部服务。
+
+在 Library 里按 `d` 再选 **Router**，可以把选中的技能加进去：选一个已有的 Router 或 **New Router**，然后输入子目录，留空表示根目录。加入 Router 不会改变这些技能自己的部署。在这里打开某个 Router 后选 **Deploy Global** 或 **Deploy Local**，两个目录各得到一个入口链接。以前单独部署的技能仍在原处，预览会提醒你。
+
+### 命令
+
+`skills router` 和 `skills bundle` 是同一个命令。
+
+```sh
+skills router create office -d "处理办公文档时使用"
+skills router add office hello-skill
+skills router add office --preset daily --branch docs/review
+skills router mkdir office drafts/later
+skills router move office hello-skill --to docs/letters
+skills router move office --branch docs --to writing
+skills router branches office --branch writing
+skills router show office
+skills router find office "起草问候语" --branch writing
+skills router load office --key hello-skill
+skills router deploy office --dry-run
+skills router deploy office
+skills router remove office hello-skill --branch writing/letters
+skills router remove office --branch writing --all
+skills router refresh office
+skills router undeploy office
+skills router rename office desk
+skills router describe desk "处理案头工作时使用"
+skills router delete desk --yes
+```
+
+`--branch PATH` 指定子目录，也可以写成 `--dir PATH`，不写表示根目录。`move` 带 key 时，把这些 key 从 `--branch` 移到 `--to`。不带 key 时移动整个子目录，`--to ""` 表示移到根目录。Router 会记下预设当时的成员。预设后来有了新成员，可以再用 `router add NAME --preset PRESET` 添加。`mkdir` 新建空子目录。移除时不写 `--branch`，就会从所有子目录移除这个 key，子目录本身保留，直到执行 `remove --branch PATH --all`。部署出去的入口下面没有成员副本或成员链接，所以递归查找也只会发现一个入口。
+
+**兼容说明**：预发布版本区分 Router 和 Tree 两种类型。`skills bundle create router NAME …` 和 `skills bundle create tree NAME …` 仍然可用，已有的定义文件按原样读取：Tree 会显示为带子目录的 Router，层级和成员都不变。程序不会迁移或改写它们。
+
+客户端需要能运行 `skills` 并读取原库。进入部署的入口目录后，给 `find`、`branches` 或 `load` 加 `--from .`，就能沿入口找到原库。查找时，程序会用原名、完整描述以及 Library 标签和备注匹配英文单词和相邻汉字。明确写出技能名时会优先匹配它。同名或并列时，用库内 key 选定来源。知道 key 就能直接读取原文。脚本和资源仍从原文件所在目录读取。
+
+`find` 和 `show` 只检查这个 Router 里的文件，只有文件变动时才重读文件头。`load` 直接读最新正文。用 `skills rename` 改名时，程序会一起改 Router 里的引用。手动移动文件后，要添加新 key 并移除失效的旧 key。移动整个库后，可以刷新索引，再重建指向旧库的部署链接。随库保留 `.skills-meta/bundles`。本机索引放在 `.skills-meta/.bundle-cache`，可以重建，Skills Manager 同步时会跳过它。
+
+## 阅读和复制原文
+
+在普通技能的预览里按 `r`，或在 Router 里按回车打开入口、索引或成员。用方向键移动，用 Page Up、Page Down 翻页。Home 和 End 可以跳到开头和结尾。按 `v` 开始选字，移动光标后按 `y` 复制选区。没有选区时，`y` 复制全文。`Y` 总是复制全文，`p` 复制文件路径。Esc 取消选区，再按一次回到原来的位置。
+
+程序会调用 `pbcopy`、`wl-copy` 或 `xclip`。如果复制失败，按 `s` 可将刚才要复制的文字存到私有临时文件。用完请删除。通过 SSH 连接时，可以在可信终端里按 `o` 用 OSC 52 发送文字。终端可能拦截或截短内容，请粘贴核对。
+
 ## 查看目标
 
 ```sh
@@ -47,7 +140,7 @@ link   claude/hello-skill -> /path/to/library/hello-skill
 applied 1 change(s)
 ```
 
-至少指定一个 `--agent`，或使用 `--all-agents` 选择所有已配置 Agent，两者不能混用。显式指定内置 Agent 时无需注册，使用与 TUI 选择器相同的目的地；`--all-agents` 不包含尚未配置的目录条目。
+要单独选择 Agent，可指定一个或多个 `--agent`，或使用 `--all-agents` 选择所有已配置 Agent，两者不能混用。显式指定内置 Agent 时无需注册，使用与 TUI 选择器相同的目的地；`--all-agents` 不包含尚未配置的目录条目。
 
 删除受管理的链接，同时保留 Library 技能：
 

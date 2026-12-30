@@ -36,7 +36,8 @@ Uppercase terms are placeholders. Prefix each command in the table with `skills`
 | Tags | `tag add/remove/set KEY [TAGS…]`, `tag list [KEY]`, `tag create NAME`, `tag describe NAME [TEXT]`, `tag color NAME [COLOR]`, `tag rename OLD NEW [--merge]`, `tag delete TAG --yes` |
 | Notes | `note get/set/clear/edit`; set accepts `KEY TEXT` or `KEY -`; edit uses `$EDITOR`; remote skills only |
 | Upstream | `accept KEY`, `check KEY/--all/--repo ALIAS`, `update KEY/--all/--repo ALIAS` |
-| Deployment | `deploy/undeploy KEYS… --agent AGENT` (repeatable), or `--all-agents`; `--dry-run` previews |
+| Deployment | `deploy/undeploy KEYS…` targets both directories. Use `--agent AGENT` (repeatable) or `--all-agents` for advanced targets. Preview with `--dry-run` |
+| Routers | `router list/create/add/mkdir/remove/move/rename/describe/delete/show/refresh/branches/find/load/deploy/undeploy`; `bundle` is the same command. See [Agent deployment](../deployment/#one-entry-for-many-skills) |
 | Agents | `agents list/catalog/add/status/clean/remove-link/adopt-link/relink` |
 | Presets | `preset list/show/create/delete/add/remove/deploy/undeploy/describe/color`, `preset rename OLD NEW [--merge]`; deploy/undeploy take `--agent AGENT` or `--all-agents` |
 | Health | `repair [--deployment AGENT/LINK=KEY]`; `--apply` executes the plan |
@@ -78,7 +79,8 @@ Keyboard hints appear in the bottom bar and follow the focused page, panel, or d
 | `?` / `Ctrl+G` | Open help; `?` types text while editing |
 | `F1` | Show complete help for the current focus, including inside dialogs; press again to close |
 | `Tab` / `Shift+Tab` | Move to the next or previous page after closing edit dialogs |
-| `1` to `6` | Select a visible tab outside text inputs; hiding Tags changes the order |
+| `1` to `7` | Select a visible tab outside text inputs; hiding Tags changes the order. Router is last |
+| Router tab keys | `c` create, `e` pick skills, `n` empty subdirectory, `v` move, `t` test a task, `b` deploy, `Ctrl+Z` undo. See [the Router tab](../deployment/#the-router-tab) |
 | `Enter` / Down | Enter from the tab strip; elsewhere activate the focused control |
 | `F2` | Open View in the Library or Agents skills panel for layout, grouping, sorting, and group order |
 | `Ctrl+←` / `Ctrl+→` | Collapse or expand all current Library or Agents skills-panel groups while results are focused |

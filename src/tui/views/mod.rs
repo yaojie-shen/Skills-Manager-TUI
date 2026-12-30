@@ -14,6 +14,7 @@ pub mod matrix;
 pub mod presets;
 pub mod preview;
 pub mod repos;
+pub mod router;
 pub mod search;
 pub mod tags;
 

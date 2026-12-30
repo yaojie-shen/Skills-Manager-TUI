@@ -55,6 +55,7 @@ pub enum Modal {
     DeploymentChoices(Box<super::name_choices::NameChoices>),
     HealthRepair(Box<super::views::health::RepairDialog>),
     Sync(Box<super::sync_picker::SyncPicker>),
+    AdvancedTargets(Box<super::deploy_picker::AgentPicker>),
     DeployTargets(Box<super::deploy_picker::DeployPicker>),
     PresetSkills(Box<SearchView>),
     Batch(Box<super::batch::Batch>),
@@ -655,6 +656,17 @@ impl Modal {
         Self::PresetSkills(Box::new(SearchView::preset_members(preset, ctx)))
     }
 
+    pub fn router_members(
+        name: &str,
+        branch: &str,
+        members: std::collections::BTreeSet<String>,
+        ctx: &Ctx,
+    ) -> Self {
+        Self::PresetSkills(Box::new(SearchView::bundle_members(
+            name, branch, members, ctx,
+        )))
+    }
+
     pub fn repositories(ctx: &Ctx) -> Self {
         Self::picker(
             " sources ".into(),
@@ -852,6 +864,7 @@ impl Modal {
             Modal::Sync(p) => p.hints(),
             Modal::Batch(p) => p.hints(),
             Modal::Repository(p) => p.hints(),
+            Modal::AdvancedTargets(p) => p.hints(),
             Modal::DeployTargets(p) => p.hints(),
             Modal::Message {
                 return_to: Some(_), ..
@@ -928,6 +941,7 @@ impl Modal {
             Self::Sync(p) => p.footer_help(),
             Self::Batch(p) => p.footer_help(),
             Self::Repository(p) => p.footer_help(),
+            Self::AdvancedTargets(p) => p.footer_help(),
             Self::DeployTargets(p) => p.footer_help(),
             Self::Input { hint, .. } => Help::new(self.hints()).detail(hint.as_str()),
             Self::Message {
@@ -970,6 +984,7 @@ impl Modal {
             Modal::Sync(p) => p.paste(text),
             Modal::Batch(picker) => picker.paste(text),
             Modal::Repository(picker) => picker.paste(text, ctx),
+            Modal::AdvancedTargets(p) => p.paste(text),
             Modal::DeployTargets(p) => p.paste(text),
             Modal::Input { input, .. } => match input.paste(text) {
                 Ok(_) => vec![],
@@ -1010,6 +1025,7 @@ impl Modal {
             Modal::PresetSkills(view) => view.handle_key(k, ctx),
             Modal::Batch(p) => p.key(k, ctx),
             Modal::Repository(p) => p.key(k, ctx),
+            Modal::AdvancedTargets(p) => p.key(k, ctx),
             Modal::DeployTargets(p) => p.key(k, ctx),
             Modal::Message {
                 kind: MessageKind::RepairResults | MessageKind::MigrationRecovery,
@@ -1336,6 +1352,7 @@ impl Modal {
             Modal::PresetSkills(view) => view.handle_mouse(m, ctx),
             Modal::Batch(p) => p.mouse(m, ctx),
             Modal::Repository(p) => p.mouse(m, ctx),
+            Modal::AdvancedTargets(p) => p.mouse(m, ctx),
             Modal::DeployTargets(p) => p.mouse(m, ctx),
             Modal::InstallComplete {
                 keys,
@@ -1527,6 +1544,7 @@ impl Modal {
             Modal::Sync(p) => p.draw(f, area, ctx),
             Modal::Batch(p) => p.draw(f, area, ctx),
             Modal::Repository(p) => p.draw(f, area, ctx),
+            Modal::AdvancedTargets(p) => p.draw(f, area, ctx),
             Modal::DeployTargets(p) => p.draw(f, area, ctx),
             Modal::Help { scroll, rect } => {
                 let lines: Vec<Line> = HELP
@@ -2412,7 +2430,8 @@ Global
   ?                 help (outside text inputs)
   Ctrl-R            rescan      Ctrl-C  quit
   Ctrl-Z  Ctrl-Y    undo and redo the last change
-  1-6               select a tab outside text inputs; focus stays on the tab strip
+  1-7               select a tab outside text inputs; focus stays on the tab strip
+                    Router is the last tab, so the older numbers keep their tabs
   Tab / Shift-Tab   select next / previous tab (close editing dialogs first)
   Enter / Down      enter the selected tab from the tab strip
   Esc / q           return one level inside the current tab; at the tab strip, quit
@@ -2441,7 +2460,34 @@ Library
   t  d  p           selected skills: tags / deploy / add to preset
   Esc               cancel multi-select; Preset actions include selections outside the filter
   u  U              check upstream / update from upstream (Git or archive sources)
+Deployment
+  d                 Global or Local links both .agents/skills and .claude/skills
+  p  u  a           project directory / undeploy selected destination / advanced targets
+  Router            pick a Router or create one, then name a subdirectory or leave it
+                    empty for the root. Adding skills changes no deployment
+  Enter  x          open subdirectory, entry, index or member / remove member from it
+  r                 open raw SKILL.md from a skill preview
+Router
+  One entry skill that finds and loads its members on demand. Members sit at the root
+  or in subdirectories; an older Tree is a Router that already has subdirectories.
+  c                 create a Router; it may start empty
+  Enter / Right     open the Router, a subdirectory, or read a member's SKILL.md
+  e                 pick skills for the open location in a searchable multi-select list
+  n                 new empty subdirectory such as docs/review; it stays until removed
+  Space / m         mark members; v and x then act on all marked
+  v                 move members to another subdirectory; on a subdirectory, move or rename it
+  x                 remove the member or subdirectory; on the Router list, delete the Router
+  /  t              filter members here and below / test which member a task would get
+  o  i  u           read the entry SKILL.md / read the index / rebuild the index
+  b                 deploy or undeploy the entry, Global or Local
+  d  r              edit the description / rename (undeploy first; both rewrite the entry)
+  Left / Esc        clear results or marks, then parent subdirectory, list, tab strip
+  Ctrl-Z  Ctrl-Y    undo / redo a Router edit while nothing else has changed it since
+  v  arrows  y      mark, extend the selection and copy it. Without a mark, copy everything
+  Y  p              copy full Markdown / file path
+  o  s              send via OSC 52 (check paste) / save privately to a temporary file
 Tags / Presets
+  b                 deploy or bundle the selected preset
   a                 Actions for the selected group or skill
   c                 create a group
   /                 filter names on the left or skills on the right

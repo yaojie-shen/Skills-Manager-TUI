@@ -35,6 +35,13 @@ pub enum Command {
     Remove,
     Relink,
     Adopt,
+    Create,
+    NewFolder,
+    Move,
+    Test,
+    Filter,
+    Entry,
+    Index,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +50,8 @@ pub enum Target {
     Tag(String),
     Preset(String),
     Repository(String),
+    /// A Router by name; empty while none exists yet.
+    Router(String),
     Batch {
         all: Vec<String>,
         visible: Vec<String>,

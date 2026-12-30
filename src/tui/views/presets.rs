@@ -382,6 +382,14 @@ impl View for PresetsView {
                     0,
                 ),
                 Item::new(
+                    Command::Deploy,
+                    "Deploy or bundle preset",
+                    KeyCode::Char('b'),
+                    true,
+                    "",
+                    0,
+                ),
+                Item::new(
                     Command::Matrix,
                     "Deployment matrix",
                     KeyCode::Char('m'),
@@ -456,6 +464,7 @@ impl View for PresetsView {
                 )];
             }
             return match command {
+                Command::Deploy => self.with_selected(|p| Modal::batch_deploy(p.members(), ctx)),
                 Command::EditMembers => self.add_members(ctx),
                 Command::Matrix => {
                     self.matrix.open(ctx);
@@ -659,6 +668,7 @@ impl View for PresetsView {
                 }
                 vec![]
             }
+            KeyCode::Char('b') => self.with_selected(|p| Modal::batch_deploy(p.members(), ctx)),
             KeyCode::Char('c') => vec![Action::OpenModal(Box::new(Modal::new_preset()))],
             KeyCode::Char('C') => {
                 if let Some(p) = self.selected() {
@@ -813,6 +823,7 @@ impl View for PresetsView {
             &[
                 ("↑↓/j/k", "select"),
                 ("a", "actions"),
+                ("b", "deploy / bundle"),
                 ("c", "create"),
                 ("x", "delete preset"),
                 ("Enter/→", "members"),

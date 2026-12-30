@@ -1027,6 +1027,11 @@ fn scan_agent(
                             report.documents.insert(name.clone(), document);
                         }
                         EntryState::Deployed
+                    } else if crate::bundle::directory(root, &name).is_ok_and(|dir| dir == res)
+                        && crate::bundle::Bundle::open(root, &name).is_ok()
+                    {
+                        report.deployed_targets.insert(name.clone(), res);
+                        EntryState::Deployed
                     } else if res.starts_with(root) {
                         // A managed target under a stale name is repaired explicitly.
                         EntryState::Foreign { target }

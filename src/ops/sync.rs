@@ -16,6 +16,7 @@ static SNAPSHOT_INDEX_ID: AtomicU64 = AtomicU64::new(0);
 const EXCLUDES: &[&str] = &[
     ".skills-meta/.sync",
     ".skills-meta/.staging",
+    ".skills-meta/.bundle-cache",
     ".skills-meta/.repair-backups",
     ".skills-meta/.metadata.lock",
     ".skills-meta/backups",

@@ -36,7 +36,8 @@ skills --json status
 | 标签 | `tag add/remove/set KEY [TAGS…]`、`tag list [KEY]`、`tag create NAME`、`tag describe NAME [TEXT]`、`tag color NAME [COLOR]`、`tag rename OLD NEW [--merge]`、`tag delete TAG --yes` |
 | 备注 | `note get/set/clear/edit`；set 接受 `KEY TEXT` 或 `KEY -`；edit 使用 `$EDITOR`；仅支持远程技能 |
 | 上游 | `accept KEY`、`check KEY/--all/--repo ALIAS`、`update KEY/--all/--repo ALIAS` |
-| 部署 | `deploy/undeploy KEYS… --agent AGENT`（可重复），或 `--all-agents`；`--dry-run` 用于预览 |
+| 部署 | `deploy/undeploy KEYS…` 默认处理两个目录。可用 `--agent AGENT`（可重复）或 `--all-agents` 指定目标。用 `--dry-run` 预览 |
+| Router | `router list/create/add/mkdir/remove/move/rename/describe/delete/show/refresh/branches/find/load/deploy/undeploy`，`bundle` 是同一个命令，详见[部署](../deployment/#多个技能共用一个入口) |
 | Agent | `agents list/catalog/add/status/clean/remove-link/adopt-link/relink` |
 | 预设 | `preset list/show/create/delete/add/remove/deploy/undeploy/describe/color`、`preset rename OLD NEW [--merge]`；deploy/undeploy 使用 `--agent AGENT` 或 `--all-agents` |
 | 健康 | `repair [--deployment AGENT/LINK=KEY]`；`--apply` 执行计划 |
@@ -78,7 +79,8 @@ incident-triage  local                   [operations]  Triage production inciden
 | `?` / `Ctrl+G` | 打开帮助；编辑时 `?` 输入普通文本 |
 | `F1` | 展开当前焦点的完整提示，在弹窗内也可使用；再次按下关闭 |
 | `Tab` / `Shift+Tab` | 关闭编辑对话框后，切换到下一页 / 上一页 |
-| `1` 到 `6` | 在文本输入框外选择可见标签页；隐藏 Tags 后顺序会变化 |
+| `1` 到 `7` | 在文本输入框外选择可见标签页；隐藏 Tags 后顺序会变化。Router 排在最后 |
+| Router 标签页按键 | `c` 新建，`e` 挑选技能，`n` 空子目录，`v` 移动，`t` 测试任务，`b` 部署，`Ctrl+Z` 撤销。详见 [Router 标签页](../deployment/#router-标签页) |
 | `Enter` / 向下 | 从顶部标签栏进入页面；其他位置激活当前控件 |
 | `F2` | 打开 Library 或 Agents 技能面板的 View 菜单，设置布局、分组、排序和分组顺序 |
 | `Ctrl+←` / `Ctrl+→` | 结果列表获得焦点时，折叠 / 展开当前所有 Library 或 Agents 技能面板分组 |

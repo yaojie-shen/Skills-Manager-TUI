@@ -20,6 +20,7 @@ use skills::reconcile::{DeployState, SkillRecord};
 /// page underneath keeps its focus and cursor exactly as they were.
 #[derive(Default)]
 pub struct Overlay {
+    reader: Option<crate::tui::reader::Reader>,
     key: Option<String>,
     agent_preview: Option<AgentPreview>,
     rect: Rect,
@@ -42,6 +43,7 @@ struct AgentPreview {
 
 impl Overlay {
     pub fn open(&mut self, key: String) {
+        self.reader = None;
         self.agent_preview = None;
         self.key = Some(key);
         self.expanded_fields = false;
@@ -74,7 +76,11 @@ impl Overlay {
             doc,
         });
     }
+    pub fn open_raw(&mut self, path: std::path::PathBuf) {
+        self.reader = Some(crate::tui::reader::Reader::open(path));
+    }
     pub fn close(&mut self) {
+        self.reader = None;
         self.agent_preview = None;
         self.key = None;
         self.browser = None;
@@ -111,9 +117,12 @@ impl Overlay {
     pub fn hints(&self) -> Option<crate::tui::app::Hints> {
         if !self.is_open() {
             None
+        } else if self.reader.is_some() {
+            Some(crate::tui::reader::Reader::hints())
         } else if self.metadata_focus {
             Some(&[
                 ("j/k ↑/↓", "scroll fields"),
+                ("r", "raw / copy"),
                 ("PgUp/PgDn", "page"),
                 ("Home/End", "top/bottom"),
                 ("Tab", "content"),
@@ -132,6 +141,7 @@ impl Overlay {
                 ("←/h", "collapse/parent"),
                 ("e", "details"),
                 (".", "hidden"),
+                ("r", "raw / copy"),
                 ("PgUp/PgDn", "page"),
                 ("Home/End", "first/last"),
                 ("Esc/q", "close"),
@@ -140,6 +150,7 @@ impl Overlay {
             Some(&[
                 ("↑↓/j/k", "scroll content"),
                 ("←/Tab", "files"),
+                ("r", "raw / copy"),
                 ("PgUp/PgDn", "page"),
                 ("Home/End", "top/bottom"),
                 ("e", "details"),
@@ -158,6 +169,18 @@ impl Overlay {
     pub fn handle_key(&mut self, k: KeyEvent) -> bool {
         if !self.is_open() {
             return false;
+        }
+        if let Some(reader) = &mut self.reader {
+            if reader.key(k) {
+                self.reader = None;
+            }
+            return true;
+        }
+        if k.code == KeyCode::Char('r')
+            && let Some(root) = &self.skill_root
+        {
+            self.open_raw(root.join("SKILL.md"));
+            return true;
         }
         if self.metadata_focus {
             match k.code {
@@ -215,6 +238,10 @@ impl Overlay {
     pub fn handle_mouse(&mut self, m: MouseEvent, ctx: &Ctx) -> bool {
         if !self.is_open() {
             return false;
+        }
+        if let Some(reader) = &mut self.reader {
+            reader.mouse(m);
+            return true;
         }
         match crate::tui::widgets::popup_mouse(m, self.rect) {
             crate::tui::widgets::PopupMouse::OutsidePress => {
@@ -291,6 +318,10 @@ impl Overlay {
         let th = &ctx.settings.theme;
         let rect = Self::popup_rect(area);
         self.rect = rect;
+        if let Some(reader) = &mut self.reader {
+            reader.draw(f, rect, ctx);
+            return;
+        }
         if self.skill_root.is_none() {
             self.skill_root = self
                 .agent_preview

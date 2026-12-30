@@ -1634,6 +1634,7 @@ name = "skills"
 version = "0.1.5"
 dependencies = [
  "anyhow",
+ "base64",
  "bzip2",
  "clap",
  "crossterm",

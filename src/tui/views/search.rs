@@ -114,6 +114,8 @@ pub struct SearchView {
     panel_active: bool,
     hidden_group: Option<(Kind, String)>,
     preset: Option<String>,
+    /// Router name and subdirectory whose members this picker edits.
+    bundle: Option<(String, String)>,
     /// The starting membership lets saves preserve unrelated concurrent edits.
     picker_original: BTreeSet<String>,
     tag: Option<String>,
@@ -164,6 +166,7 @@ impl Default for SearchView {
             panel_active: true,
             hidden_group: None,
             preset: None,
+            bundle: None,
             picker_original: BTreeSet::new(),
             tag: None,
             target: None,
@@ -356,7 +359,10 @@ impl SearchView {
     }
 
     fn is_picker(&self) -> bool {
-        self.preset.is_some() || self.tag.is_some() || self.target.is_some()
+        self.preset.is_some()
+            || self.bundle.is_some()
+            || self.tag.is_some()
+            || self.target.is_some()
     }
 
     fn is_library(&self) -> bool {
@@ -552,6 +558,10 @@ impl SearchView {
                 agent.display_name(),
                 skills::paths::contract_tilde(&agent.skills_path())
             ),
+            None if self.bundle.is_some() => {
+                let (name, branch) = self.bundle.as_ref().unwrap();
+                format!(" Router: {name} /{branch} · members ")
+            }
             None => self.tag.as_ref().map_or_else(
                 || {
                     format!(
@@ -593,6 +603,20 @@ impl SearchView {
             view.checked = p.members().into_iter().collect();
             view.picker_original = view.checked.clone();
         }
+        view.focus_list();
+        view
+    }
+
+    /// Pick the members of one Router subdirectory; the root is "".
+    pub fn bundle_members(name: &str, branch: &str, members: BTreeSet<String>, ctx: &Ctx) -> Self {
+        let mut view = Self {
+            bundle: Some((name.into(), branch.into())),
+            multi: true,
+            ..Self::default()
+        };
+        view.refresh(ctx);
+        view.checked = members;
+        view.picker_original = view.checked.clone();
         view.focus_list();
         view
     }
@@ -682,6 +706,35 @@ impl SearchView {
                             }
                         })?;
                         Ok(format!("updated members of {tag}"))
+                    })
+                }),
+                keys,
+            )];
+        }
+        if let Some((name, branch)) = self.bundle.clone() {
+            let added: Vec<_> = self
+                .checked
+                .difference(&self.picker_original)
+                .cloned()
+                .collect();
+            let removed: Vec<_> = self
+                .picker_original
+                .difference(&self.checked)
+                .cloned()
+                .collect();
+            let keys = self.checked.union(&self.picker_original).cloned().collect();
+            return vec![Action::BatchMeta(
+                Box::new(move |ws| {
+                    skills::history::router_edit(ws, Some(&name), Some(&name), |ws| {
+                        let old = skills::bundle::Bundle::open(&ws.root, &name)?;
+                        let mut bundle = old.clone();
+                        // A key someone else already removed is not an error here.
+                        for key in removed {
+                            let _ = bundle.remove(Some(&branch), &[key]);
+                        }
+                        bundle.add(&branch, &added);
+                        let index = bundle.save(ws, Some(&old))?;
+                        Ok(format!("Router {name} · {} members", index.members.len()))
                     })
                 }),
                 keys,
@@ -1841,7 +1894,7 @@ impl View for SearchView {
             }
         }
         // Missing fixed members remain selected until the user removes them.
-        if self.preset.is_none() {
+        if self.preset.is_none() && self.bundle.is_none() {
             self.checked.retain(|key| ctx.snap.get(key).is_some());
         }
         self.updates.retain(|key, check| {
@@ -2208,6 +2261,12 @@ impl View for SearchView {
                 _ => {}
             },
             Focus::Preview => match k.code {
+                KeyCode::Char('r') => {
+                    if let Some(record) = self.selected(ctx) {
+                        self.overlay.open(record.key.clone());
+                        self.overlay.open_raw(record.path.join("SKILL.md"));
+                    }
+                }
                 KeyCode::Char('e') => {
                     if let Some(record) = self.selected(ctx) {
                         self.overlay.open(record.key.clone());
@@ -2483,6 +2542,11 @@ impl View for SearchView {
                     "Select the skills to include in this tag",
                     "Save the staged tag membership",
                 )
+            } else if self.bundle.is_some() {
+                (
+                    "Select the skills this Router location holds",
+                    "Save the staged Router membership",
+                )
             } else {
                 (
                     "Select the skills to include in this preset",
@@ -2634,6 +2698,7 @@ impl View for SearchView {
                 ("m", "multi-select"),
                 ("a", "actions"),
                 ("/", "search"),
+                ("d", "deploy"),
                 ("v", "layout"),
                 ("F2", "view"),
             ],
@@ -2646,6 +2711,7 @@ impl View for SearchView {
                 ("v", "layout"),
             ],
             Focus::Preview => &[
+                ("r", "raw / copy"),
                 ("j/k", "scroll"),
                 ("e", "expand fields"),
                 ("Esc", "back"),

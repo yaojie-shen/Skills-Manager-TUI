@@ -6,6 +6,7 @@
 //! inventory snapshot, refreshed after writes or watched external changes.
 
 pub mod agents;
+pub mod bundle;
 pub mod config;
 pub mod dict;
 mod file_set;

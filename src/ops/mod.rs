@@ -5,6 +5,7 @@ pub mod deploy;
 pub mod edit;
 pub mod install;
 pub mod name_choices;
+pub mod paired;
 pub mod repair;
 pub mod source;
 pub mod sync;

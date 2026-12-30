@@ -16,7 +16,7 @@ use super::theme::Theme;
 use super::toast::Toasts;
 use super::views::{
     View, agents::AgentsView, health::HealthView, presets::PresetsView, repos::ReposView,
-    search::SearchView, tags::TagsView,
+    router::RouterView, search::SearchView, tags::TagsView,
 };
 use super::widgets::{SPINNER, dim_inactive, fit, width};
 use crate::tui::components::command_palette::{
@@ -50,6 +50,7 @@ pub enum Tab {
     Agents,
     Repos,
     Health,
+    Router,
 }
 
 #[cfg(test)]
@@ -83,13 +84,15 @@ enum AppFocus {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    // Router comes last so the number keys of the older tabs stay put.
+    pub const ALL: [Tab; 7] = [
         Tab::Search,
         Tab::Tags,
         Tab::Presets,
         Tab::Agents,
         Tab::Repos,
         Tab::Health,
+        Tab::Router,
     ];
     pub fn visible(tags_enabled: bool) -> Vec<Tab> {
         Self::ALL
@@ -105,6 +108,7 @@ impl Tab {
             Tab::Agents => "Agents",
             Tab::Health => "Health",
             Tab::Repos => "Repos",
+            Tab::Router => "Router",
         }
     }
 }
@@ -283,6 +287,7 @@ pub struct App {
     agents_dirty: bool,
     pub health: HealthView,
     pub repos: ReposView,
+    pub router: RouterView,
     repos_dirty: bool,
     pub modal: Option<Modal>,
     context_menu: Option<ContextMenu>,
@@ -471,6 +476,7 @@ impl App {
             agents_dirty: true,
             health: HealthView::default(),
             repos: ReposView::default(),
+            router: RouterView::default(),
             repos_dirty: true,
             modal: None,
             context_menu: None,
@@ -629,6 +635,7 @@ impl App {
             self.repos.refresh(&ctx);
             self.repos_dirty = false;
         }
+        self.router.refresh(&ctx);
         if let Some(m) = self.modal.as_mut() {
             m.refresh(&ctx);
         }
@@ -1526,6 +1533,7 @@ impl App {
             Tab::Presets => self.presets.paste(text, &ctx),
             Tab::Health => self.health.paste(text, &ctx),
             Tab::Repos => self.repos.paste(text, &ctx),
+            Tab::Router => self.router.paste(text, &ctx),
             Tab::Agents => self.agents.paste(text, &ctx),
         }
     }
@@ -1593,6 +1601,7 @@ impl App {
                 Tab::Agents => self.agents.handle_key(k, &ctx),
                 Tab::Health => self.health.handle_key(k, &ctx),
                 Tab::Repos => self.repos.handle_key(k, &ctx),
+                Tab::Router => self.router.handle_key(k, &ctx),
             };
         }
         // Library and Agents View are available from the tab strip too. Keep App focus at
@@ -1638,6 +1647,7 @@ impl App {
                 Tab::Agents => self.agents.handle_key(k, &ctx),
                 Tab::Health => self.health.handle_key(k, &ctx),
                 Tab::Repos => self.repos.handle_key(k, &ctx),
+                Tab::Router => self.router.handle_key(k, &ctx),
             };
         }
         if !keymap::plain(k) {
@@ -1651,6 +1661,7 @@ impl App {
                 Tab::Agents => self.agents.handle_control_key(k, &ctx),
                 Tab::Health => self.health.handle_control_key(k, &ctx),
                 Tab::Repos => self.repos.handle_control_key(k, &ctx),
+                Tab::Router => self.router.handle_control_key(k, &ctx),
             };
         }
         if keymap::character(k, ':') {
@@ -1665,6 +1676,7 @@ impl App {
                 Tab::Agents => self.agents.actions_menu(&ctx),
                 Tab::Health => self.health.actions_menu(&ctx),
                 Tab::Repos => self.repos.actions_menu(&ctx),
+                Tab::Router => self.router.actions_menu(&ctx),
             }
         } else {
             None
@@ -1690,6 +1702,7 @@ impl App {
                             Tab::Tags => self.tags.focus_from_above(),
                             Tab::Presets => self.presets.focus_from_above(),
                             Tab::Repos => self.repos.focus_from_above(),
+                            Tab::Router => self.router.focus_from_above(),
                             Tab::Health => self.health.focus_input(),
                             _ => {}
                         }
@@ -1704,7 +1717,7 @@ impl App {
                 KeyCode::Right | KeyCode::Tab => {
                     return vec![Action::SwitchTab(tabs[(index + 1) % tabs.len()])];
                 }
-                KeyCode::Char(c @ '1'..='6') if keymap::plain(k) => {
+                KeyCode::Char(c @ '1'..='7') if keymap::plain(k) => {
                     return tabs
                         .get((c as u8 - b'1') as usize)
                         .map(|t| vec![Action::SwitchTab(*t)])
@@ -1712,6 +1725,12 @@ impl App {
                 }
                 KeyCode::Char('?') if keymap::plain(k) => {
                     return vec![Action::OpenModal(Box::new(Modal::help()))];
+                }
+                // The Router page advertises its keys in an otherwise empty
+                // pane, so a letter typed from the tab strip goes to the page.
+                KeyCode::Char(_) if self.tab == Tab::Router && keymap::plain(k) => {
+                    self.focus = AppFocus::Page;
+                    self.router.focus_root();
                 }
                 _ => return vec![],
             }
@@ -1759,7 +1778,7 @@ impl App {
             KeyCode::Char('?') if keymap::plain(k) => {
                 return vec![Action::OpenModal(Box::new(Modal::help()))];
             }
-            KeyCode::Char(c @ '1'..='6') if keymap::plain(k) => {
+            KeyCode::Char(c @ '1'..='7') if keymap::plain(k) => {
                 return Tab::visible(self.settings.tags_enabled)
                     .get((c as u8 - b'1') as usize)
                     .map(|t| vec![Action::SwitchTab(*t)])
@@ -1774,6 +1793,7 @@ impl App {
             Tab::Agents => self.agents.handle_key(k, &ctx),
             Tab::Health => self.health.handle_key(k, &ctx),
             Tab::Repos => self.repos.handle_key(k, &ctx),
+            Tab::Router => self.router.handle_key(k, &ctx),
         }
     }
 
@@ -1840,6 +1860,7 @@ impl App {
                 || (self.tab == Tab::Presets && self.presets.input_focused())
                 || (self.tab == Tab::Health && self.health.input_focused())
                 || (self.tab == Tab::Repos && self.repos.input_focused())
+                || (self.tab == Tab::Router && self.router.input_focused())
                 || (self.tab == Tab::Agents && self.agents.editing()))
     }
 
@@ -1859,6 +1880,7 @@ impl App {
             Tab::Agents => self.agents.actions_menu(&ctx),
             Tab::Health => self.health.actions_menu(&ctx),
             Tab::Repos => self.repos.actions_menu(&ctx),
+            Tab::Router => self.router.actions_menu(&ctx),
         }
         .is_some()
     }
@@ -1871,6 +1893,7 @@ impl App {
             Tab::Agents => &self.agents,
             Tab::Health => &self.health,
             Tab::Repos => &self.repos,
+            Tab::Router => &self.router,
         }
     }
 
@@ -1882,6 +1905,7 @@ impl App {
             Tab::Agents => &mut self.agents,
             Tab::Health => &mut self.health,
             Tab::Repos => &mut self.repos,
+            Tab::Router => &mut self.router,
         }
     }
 
@@ -1917,6 +1941,7 @@ impl App {
                     Tab::Tags => self.tags.context_execute(target, command, &ctx),
                     Tab::Presets => self.presets.context_execute(target, command, &ctx),
                     Tab::Repos => self.repos.context_execute(target, command, &ctx),
+                    Tab::Router => self.router.context_execute(target, command, &ctx),
                     Tab::Agents => self.agents.context_execute(target, command, &ctx),
                     Tab::Health => self.health.context_execute(target, command, &ctx),
                 }
@@ -1990,6 +2015,7 @@ impl App {
                 Tab::Agents => self.agents.handle_mouse(m, &ctx),
                 Tab::Health => self.health.handle_mouse(m, &ctx),
                 Tab::Repos => self.repos.handle_mouse(m, &ctx),
+                Tab::Router => self.router.handle_mouse(m, &ctx),
             };
         }
         if m.kind == MouseEventKind::Down(MouseButton::Left)
@@ -2006,6 +2032,7 @@ impl App {
                 Tab::Tags => self.tags.context_menu(m.column, m.row, &ctx),
                 Tab::Presets => self.presets.context_menu(m.column, m.row, &ctx),
                 Tab::Repos => self.repos.context_menu(m.column, m.row, &ctx),
+                Tab::Router => self.router.context_menu(m.column, m.row, &ctx),
                 Tab::Agents => self.agents.context_menu(m.column, m.row, &ctx),
                 Tab::Health => self.health.context_menu(m.column, m.row, &ctx),
             };
@@ -2044,6 +2071,7 @@ impl App {
             Tab::Agents => self.agents.handle_mouse(m, &ctx),
             Tab::Health => self.health.handle_mouse(m, &ctx),
             Tab::Repos => self.repos.handle_mouse(m, &ctx),
+            Tab::Router => self.router.handle_mouse(m, &ctx),
         }
     }
 
@@ -2338,6 +2366,7 @@ impl App {
             Tab::Presets => &mut self.presets,
             Tab::Agents => &mut self.agents,
             Tab::Repos => &mut self.repos,
+            Tab::Router => &mut self.router,
             Tab::Health => &mut self.health,
         };
         view.focus_root();
@@ -2387,6 +2416,7 @@ impl App {
             Tab::Agents => &mut self.agents,
             Tab::Health => &mut self.health,
             Tab::Repos => &mut self.repos,
+            Tab::Router => &mut self.router,
         };
         view.enter();
     }
@@ -2794,6 +2824,7 @@ impl App {
             Tab::Agents => self.agents.draw(f, rows[1], &ctx),
             Tab::Health => self.health.draw(f, rows[1], &ctx),
             Tab::Repos => self.repos.draw(f, rows[1], &ctx),
+            Tab::Router => self.router.draw(f, rows[1], &ctx),
         }
         if self.focus == AppFocus::Tabs && !self.active_view().overlay_open() {
             dim_inactive(rows[1], f.buffer_mut());
@@ -6714,7 +6745,8 @@ mod context_menu_tests {
     #[test]
     fn page_overlays_keep_keyboard_hints_when_mouse_crosses_background_panels() {
         let (_root, mut app) = interactive_app();
-        for tab in Tab::ALL {
+        // Router reads raw files in its own reader, not the shared preview.
+        for tab in Tab::ALL.into_iter().filter(|tab| *tab != Tab::Router) {
             app.apply(Action::SwitchTab(tab));
             app.enter_page();
             draw_app(&mut app, 140, 40);
@@ -7497,11 +7529,11 @@ mod context_menu_tests {
             &mut app,
             "deployment target modal",
             &[
-                ("Tab/Shift+Tab", "list / buttons"),
-                ("Enter/Space", "select / activate"),
-                ("↑↓", "move"),
+                ("Enter", "open"),
+                ("u", "undeploy"),
                 ("p", "project path"),
-                ("Esc", "cancel"),
+                ("a", "advanced"),
+                ("Esc", "back"),
             ],
         );
         let ctx = Ctx {
@@ -8015,7 +8047,8 @@ mod context_menu_tests {
     #[test]
     fn mouse_context_menu_flow_works_for_every_page_on_isolated_fixture() {
         let (_root, mut app) = interactive_app();
-        for tab in Tab::ALL {
+        // Router has no skill preview to open; its own test covers its menu.
+        for tab in Tab::ALL.into_iter().filter(|tab| *tab != Tab::Router) {
             app.apply(Action::SwitchTab(tab));
             app.enter_page();
             let (_column, _row) = open_first_menu(&mut app, 140, 35);
@@ -8025,6 +8058,7 @@ mod context_menu_tests {
                     assert!(matches!(request.target, Target::Skill(_)));
                 }
                 Tab::Repos => assert!(matches!(request.target, Target::Skill(_))),
+                Tab::Router => unreachable!(),
                 Tab::Agents => assert!(matches!(
                     request.target,
                     Target::Entry { ref scope, .. } if scope == "sample-agent"

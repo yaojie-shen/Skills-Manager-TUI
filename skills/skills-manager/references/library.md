@@ -19,6 +19,8 @@ How a Skills Manager Library is laid out on disk, how the manager finds skills i
     ├── repos/<alias>.toml          source, revision, baseline, note per installed skill
     ├── repos/.root.toml            source records for skills outside repos/
     ├── tags/<tag>.toml             one tag definition each
+    ├── bundles/<name>/             one Router: its entry SKILL.md and a portable members.toml
+    ├── .bundle-cache/              disposable, machine-local Router indexes
     ├── presets/<preset>.toml       one preset each
     ├── dictionary.tsv              optional search dictionary (hand-editable)
     ├── .staging/                   in-progress installs and metadata writes
@@ -106,9 +108,11 @@ Write skills into the Library, never into an agent directory.
 
 ## Project stores
 
-`<project>/.agents/skills` is a separate, project-scoped store with the same layout. CLI commands use it with `--local` (current directory) or `--project DIR`; these cannot be combined with `--root`. Read commands fail if the store does not exist yet; `init`, `install`, and `agents add` create it. Agent directories for a project store default to paths inside the project, and the manager refuses paths that escape it.
+`--local` uses the launch directory and `--project DIR` selects a deployment project. Both CLI and TUI retain the central Library, including for edits and installs. To open an older project store, pass `--root DIR/.agents/skills` explicitly. Destinations cannot escape a project or overlap the Library.
 
-In the TUI, `--project DIR` and `--local` only choose where deployments go; the TUI still opens the global Library.
+## Routers
+
+Each Router is the directory `.skills-meta/bundles/NAME`. Keep its generated `SKILL.md` and `members.toml` together. Use `skills router` (the same command as `skills bundle`) to edit membership, rename or delete it. Only Library keys and subdirectory paths identify members; `[branches]` in the manifest maps each path, `""` for the root, to its keys; an empty list is an empty subdirectory. `kind` is `router`, or `tree` for one made by a pre-release build, and both behave the same. Their resources stay beside the original `SKILL.md`. After a source edit or update, `find` and `show` check identities and reread changed headers. `refresh` forces a rebuild. After a manual move, add the new key and remove the old one. Exclude `.skills-meta/.bundle-cache` from any manual Git backup, as it contains resolved local paths.
 
 ## Git backup
 

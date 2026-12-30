@@ -20,6 +20,17 @@ pub struct SkillDoc {
     pub external: bool,
 }
 
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.contains("--")
+}
+
 impl SkillDoc {
     pub(crate) fn load_cached(
         dir: &Path,
@@ -53,14 +64,7 @@ impl SkillDoc {
         if name.is_empty() {
             bail!("frontmatter has no `name`");
         }
-        if name.len() > 64
-            || !name
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            || name.starts_with('-')
-            || name.ends_with('-')
-            || name.contains("--")
-        {
+        if !valid_name(&name) {
             bail!("invalid skill name: use 1–64 lowercase letters, digits and single hyphens");
         }
         Ok(Self {

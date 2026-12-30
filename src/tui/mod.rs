@@ -23,6 +23,8 @@ mod latency_bench;
 mod markdown;
 mod modal;
 mod name_choices;
+mod quick;
+mod reader;
 mod repository_picker;
 mod settings;
 mod sync_coordinator;

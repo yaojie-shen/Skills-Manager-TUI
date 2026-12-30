@@ -361,7 +361,7 @@ impl MetaStore {
         Ok(paths)
     }
 
-    fn decode_skill(document: &toml::Value, key: &str) -> Result<Option<SkillMeta>> {
+    pub(crate) fn decode_skill(document: &toml::Value, key: &str) -> Result<Option<SkillMeta>> {
         let Some(mut value) = document
             .get("skills")
             .and_then(|skills| skills.get(Self::entry(key)))
